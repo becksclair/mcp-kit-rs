@@ -16,8 +16,10 @@ Each module sits behind a Cargo feature and owns one concern.
   metadata. Verifiers live in their own files under `src/auth/`. Token issuance
   stays in sky-auth.
 - [`widget`](src/widget.rs) owns widget resource metadata and asset serving.
-- [`events`](src/events.rs) owns the `2026-07-28` `events/*` methods and
-  webhook signing. rmcp still answers `server/discover`.
+- [`events`](src/events.rs) owns the `io.modelcontextprotocol/events` methods,
+  Standard Webhooks signing, and the verification echo. rmcp still answers
+  `server/discover`. Check changes against the
+  [extension spec](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx).
 
 The caller owns its MCP handler and tool definitions. Follow the
 [ping example](examples/ping.rs) to add a tool through rmcp. Pass caller-owned

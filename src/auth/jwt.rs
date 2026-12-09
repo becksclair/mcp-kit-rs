@@ -156,6 +156,9 @@ impl fmt::Debug for JwtVerifier {
 
 #[derive(Deserialize)]
 struct Claims {
+    // A string, so an `iss` array is rejected even when it lists the issuer.
+    #[allow(dead_code)]
+    iss: String,
     sub: String,
     aud: super::Audience,
     exp: u64,

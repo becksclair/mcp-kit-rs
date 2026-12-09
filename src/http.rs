@@ -96,6 +96,8 @@ pub enum ConfigError {
     InvalidPublicBaseUrl,
     #[error("auth requires a public base URL to name the protected resource")]
     AuthRequiresPublicBaseUrl,
+    #[error("events require auth so each subscription has a principal")]
+    EventsRequireAuth,
 }
 
 impl HttpConfig {
@@ -230,12 +232,32 @@ impl HttpConfig {
     }
 
     /// Answers `2026-07-28` MCP Events methods on `/mcp` from `backend`, after
-    /// any bearer check.
+    /// the bearer check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless [`Self::with_auth`] ran first, because every
+    /// subscription belongs to an authenticated principal.
     #[cfg(feature = "events")]
-    #[must_use]
-    pub fn with_events(mut self, backend: impl crate::events::EventsBackend) -> Self {
+    pub fn with_events(
+        mut self,
+        backend: impl crate::events::EventsBackend,
+    ) -> Result<Self, ConfigError> {
+        if self.auth.is_none() {
+            return Err(ConfigError::EventsRequireAuth);
+        }
+
         self.events = Some(Arc::new(backend));
-        self
+        Ok(self)
+    }
+
+    /// The protected resource URI, `<public base URL>/mcp`, for use as the
+    /// token audience.
+    #[must_use]
+    pub fn resource_url(&self) -> Option<String> {
+        self.public_origin
+            .as_ref()
+            .map(|public| format!("{}/mcp", public.origin))
     }
 
     fn allowed_hosts(&self) -> Vec<String> {

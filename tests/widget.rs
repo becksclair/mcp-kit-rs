@@ -37,6 +37,11 @@ fn remaps_only_stale_hashed_entries_to_the_current_build() {
         Some("assets/index-Sty98765.css")
     );
     assert_eq!(
+        current_entry_asset_for("assets/index-A-123456.js", &entries),
+        Some("assets/index-Cur12345.js"),
+        "a hash may contain a hyphen"
+    );
+    assert_eq!(
         current_entry_asset_for("assets/index-Cur12345.js", &entries),
         None
     );
@@ -119,6 +124,10 @@ async fn serves_widget_assets_with_cache_and_cross_origin_headers() {
             &b"export const current = 1;"[..],
         ),
         ("assets/logo.svg", &b"<svg/>"[..]),
+        (
+            "assets/index-chunk-Ab12Cd34.js",
+            &b"export const chunk = 1;"[..],
+        ),
     ]);
     let assets = WidgetAssets::new(files, ["assets/index-Cur12345.js"]);
     let embedded = WidgetAssets::new(
@@ -176,6 +185,14 @@ async fn serves_widget_assets_with_cache_and_cross_origin_headers() {
 
     assert_eq!(unhashed.headers()[header::CACHE_CONTROL], "no-cache");
     assert_eq!(unhashed.headers()[header::CONTENT_TYPE], "image/svg+xml");
+
+    let chunk = get("/ui/assets/index-chunk-Ab12Cd34.js").await.unwrap();
+
+    assert_eq!(
+        chunk.text().await.unwrap(),
+        "export const chunk = 1;",
+        "existing files are never remapped"
+    );
 
     let missing = get("/ui/assets/vendor-Old00001.js").await.unwrap();
 

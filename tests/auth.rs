@@ -407,6 +407,10 @@ async fn rejects_missing_expired_foreign_and_forged_tokens_with_401() {
             )),
         ),
         (
+            "issuer array",
+            ed25519.sign(&with(valid.clone(), "iss", json!([issuer_url]))),
+        ),
+        (
             "issuer with trailing slash",
             ed25519.sign(&with(valid.clone(), "iss", json!(format!("{issuer_url}/")))),
         ),

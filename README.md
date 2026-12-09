@@ -11,7 +11,7 @@ verifies its tokens.
 | `http` | yes | `mcp_kit::http` | `POST /mcp`, `GET /healthz`, `Host` allowlist, concurrency cap, body-inclusive timeout, security headers, request logs, `TCP_NODELAY`, bounded shutdown drain |
 | `auth` | yes | `mcp_kit::auth` | RFC 9728 metadata, RFC 6750 challenges, JWKS JWT (`EdDSA`, `RS256`), RFC 7662 introspection, static tokens, `CompositeVerifier` |
 | `widget` | no | `mcp_kit::widget` | `ui://` resource metadata, dual MCP Apps and ChatGPT CSP, hashed asset serving with stale-entry remapping |
-| `events` | no | `mcp_kit::events` | `2026-07-28` `events/*` methods, HMAC-SHA256 webhook signing and verification echo |
+| `events` | no (implies `auth`) | `mcp_kit::events` | `io.modelcontextprotocol/events` (`2026-07-28`) webhook subscriptions, Standard Webhooks signing, SSRF-hardened verification echo |
 
 `--no-default-features` builds an empty crate. TLS uses rustls; nothing links
 OpenSSL.
@@ -26,11 +26,10 @@ HTTP config. The full program is [the protected example](examples/protected.rs).
 const ISSUER: &str = "https://auth.heliasar.com";
 let public = "https://tidal.heliasar.com";
 
-let verifier = JwtVerifier::new(JwtConfig::new(ISSUER, format!("{public}/mcp")))?;
+let config = HttpConfig::new("tidal", env!("CARGO_PKG_VERSION"))?.with_public_base_url(public)?;
+let verifier = JwtVerifier::new(JwtConfig::new(ISSUER, config.resource_url().unwrap()))?;
 let auth = ResourceServer::new(ISSUER, verifier).with_required_scopes(["tidal"]);
-let config = HttpConfig::new("tidal", env!("CARGO_PKG_VERSION"))?
-    .with_public_base_url(public)?
-    .with_auth(auth)?;
+let config = config.with_auth(auth)?;
 let router = http::router(config, || Ok(Tidal::new()));
 http::serve_until_signal(TcpListener::bind("127.0.0.1:3000").await?, router, http::DEFAULT_DRAIN_TIMEOUT).await?;
 ```

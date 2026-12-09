@@ -44,10 +44,11 @@ impl ServerHandler for Whoami {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let public =
         std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:3000".into());
-    let verifier = JwtVerifier::new(JwtConfig::new(ISSUER, format!("{public}/mcp")))?;
-    let config = HttpConfig::new("whoami", env!("CARGO_PKG_VERSION"))?
-        .with_public_base_url(&public)?
-        .with_auth(ResourceServer::new(ISSUER, verifier))?;
+    let config =
+        HttpConfig::new("whoami", env!("CARGO_PKG_VERSION"))?.with_public_base_url(&public)?;
+    let resource = config.resource_url().expect("the public base URL is set");
+    let verifier = JwtVerifier::new(JwtConfig::new(ISSUER, resource))?;
+    let config = config.with_auth(ResourceServer::new(ISSUER, verifier))?;
     let listener = TcpListener::bind("127.0.0.1:3000").await?;
     println!("Listening on http://{}", listener.local_addr()?);
 

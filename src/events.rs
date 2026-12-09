@@ -1,25 +1,32 @@
-//! `2026-07-28` MCP Events over webhooks.
+//! The `io.modelcontextprotocol/events` extension ([SEP-3415]) for `2026-07-28`
+//! servers, with webhook delivery.
 //!
 //! [`HttpConfig::with_events`](crate::http::HttpConfig::with_events) answers
 //! `events/list`, `events/subscribe`, and `events/unsubscribe` on `/mcp` from a
-//! caller-owned [`EventsBackend`], after any bearer check. rmcp keeps answering
-//! `server/discover`; advertise the capability there with [`advertise`].
+//! caller-owned [`EventsBackend`], after the bearer check. rmcp keeps answering
+//! `server/discover`; declare the extension there with [`advertise`].
 //!
-//! Webhook deliveries carry an HMAC-SHA256 signature in
-//! [`SIGNATURE_HEADER`]. Call [`send_verification_echo`] from
-//! [`EventsBackend::subscribe`] to prove the subscriber controls its URL
-//! before activating the subscription.
+//! Webhook bodies are signed with the Standard Webhooks scheme ([`sign`],
+//! [`verify`]). Call [`send_verification_echo`] from
+//! [`EventsBackend::subscribe`] before activating delivery to a new URL.
+//!
+//! [SEP-3415]: https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::to_bytes,
     extract::{Request, State},
-    http::{Method, StatusCode, Uri, header, request::Parts},
+    http::{HeaderMap, Method, StatusCode, Uri, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use base64::prelude::{BASE64_STANDARD, Engine};
 use hmac::{Hmac, KeyInit, Mac};
 use rmcp::model::ServerCapabilities;
 use serde::Serialize;
@@ -34,12 +41,21 @@ use crate::BoxFuture;
 /// The protocol version that carries MCP Events.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 
-/// Header carrying `sha256=<hex HMAC>` of a webhook body.
-pub const SIGNATURE_HEADER: &str = "x-mcp-signature-256";
+/// The extension's key in `capabilities.extensions`.
+pub const EXTENSION_ID: &str = "io.modelcontextprotocol/events";
+
+/// Header naming the subscription on every webhook POST.
+pub const SUBSCRIPTION_ID_HEADER: &str = "x-mcp-subscription-id";
 
 const INVALID_PARAMS: i64 = -32602;
 const HEADER_MISMATCH: i64 = -32020;
-const NAME_MISMATCH: i64 = -32043;
+const NOT_FOUND: i64 = -32023;
+const FORBIDDEN: i64 = -32024;
+const CALLBACK_ENDPOINT_ERROR: i64 = -32027;
+
+const EVENTS_METHODS: [&str; 3] = ["events/list", "events/subscribe", "events/unsubscribe"];
+const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
+const ECHO_BODY_LIMIT: usize = 4 * 1024;
 
 /// An event a client may subscribe to, as listed by `events/list`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -55,17 +71,49 @@ pub struct EventDescriptor {
     pub payload_schema: Value,
 }
 
+/// A Standard Webhooks signing secret, held as its decoded key bytes.
+#[derive(Clone)]
+pub struct WebhookSecret(Zeroizing<Vec<u8>>);
+
+impl WebhookSecret {
+    /// Parses `whsec_` followed by base64 of 24 to 64 bytes.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let key = Zeroizing::new(BASE64_STANDARD.decode(value.strip_prefix("whsec_")?).ok()?);
+
+        (24..=64).contains(&key.len()).then(|| Self(key))
+    }
+}
+
+impl std::fmt::Debug for WebhookSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebhookSecret(..)")
+    }
+}
+
+/// The subscription lifetime the client suggested with `ttlMs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtlRequest {
+    /// `ttlMs` was omitted: use the server default.
+    Default,
+    /// `ttlMs: null`: the client asks for no expiry.
+    NoExpiry,
+    /// A suggested lifetime in milliseconds.
+    Millis(u64),
+}
+
 /// A validated `events/subscribe` request.
 #[derive(Debug)]
 pub struct SubscribeParams {
     pub name: String,
     pub arguments: Map<String, Value>,
-    /// The subscriber's webhook URL.
+    /// The subscriber's `https` webhook URL.
     pub url: String,
-    /// The HMAC key for signing deliveries to `url`.
-    pub secret: Zeroizing<String>,
-    /// Requested subscription lifetime in milliseconds.
-    pub ttl_ms: Option<u64>,
+    /// The key for signing deliveries to `url`.
+    pub secret: WebhookSecret,
+    /// Where delivery should start; `None` means from now.
+    pub cursor: Option<String>,
+    pub ttl: TtlRequest,
 }
 
 /// A validated `events/unsubscribe` request.
@@ -79,19 +127,22 @@ pub struct UnsubscribeParams {
 /// An active subscription returned by `events/subscribe`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Subscription {
+    /// A handle derived from `(principal, url, name, arguments)`.
     pub id: String,
-    /// RFC 3339 time by which the client must subscribe again.
-    pub refresh_before: String,
+    /// ISO 8601 time by which the client must subscribe again, or `None` for
+    /// no expiry.
+    pub refresh_before: Option<String>,
     pub cursor: Option<String>,
     pub truncated: bool,
 }
 
 /// A JSON-RPC error returned to the client.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq)]
 #[error("{message} ({code})")]
 pub struct EventsError {
     pub code: i64,
     pub message: String,
+    pub data: Option<Value>,
 }
 
 impl EventsError {
@@ -100,17 +151,29 @@ impl EventsError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
     }
 
-    /// A `-32602 Invalid params` error.
+    /// `InvalidParams` (`-32602`).
     pub fn invalid_params(message: impl Into<String>) -> Self {
         Self::new(INVALID_PARAMS, message)
     }
+
+    /// `NotFound` (`-32023`), such as an unknown event or subscription.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(NOT_FOUND, message)
+    }
+
+    /// `Forbidden` (`-32024`).
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(FORBIDDEN, message)
+    }
 }
 
-/// Stores subscriptions. Each call receives the HTTP request parts, which hold
-/// the [`AuthContext`](crate::auth::AuthContext) when auth is on.
+/// Stores subscriptions. Each call receives the HTTP request parts, whose
+/// extensions always hold the caller's
+/// [`AuthContext`](crate::auth::AuthContext): the subscription principal.
 pub trait EventsBackend: Send + Sync + 'static {
     /// Lists the events available to this caller.
     fn list<'a>(
@@ -133,10 +196,14 @@ pub trait EventsBackend: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<(), EventsError>>;
 }
 
-/// Adds the `events` capability that rmcp reports from `server/discover`.
+/// Declares the extension in the capabilities rmcp reports from
+/// `server/discover`.
 #[must_use]
 pub fn advertise(mut capabilities: ServerCapabilities) -> ServerCapabilities {
-    capabilities.extra.insert("events".into(), json!({}));
+    capabilities
+        .extensions
+        .get_or_insert_default()
+        .insert(EXTENSION_ID.into(), Map::new());
     capabilities
 }
 
@@ -158,21 +225,24 @@ pub(crate) fn intercept(
     router.route_layer(middleware::from_fn_with_state(interceptor, answer_events))
 }
 
-/// Answers `2026-07-28` Events requests and passes everything else to rmcp
-/// unchanged.
+/// Answers `2026-07-28` Events requests, routed by `Mcp-Method`, and passes
+/// everything else to rmcp without reading the body.
 async fn answer_events(
     State(interceptor): State<Arc<Interceptor>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let events_version = request
-        .headers()
+    let headers = request.headers();
+    let events_version = headers
         .get("mcp-protocol-version")
         .is_some_and(|version| version.as_bytes() == PROTOCOL_VERSION.as_bytes());
+    let routed = header_text(headers, "mcp-method")
+        .filter(|method| EVENTS_METHODS.contains(method))
+        .map(str::to_owned);
 
-    if request.method() != Method::POST || !events_version {
+    let (Some(routed), true) = (routed, events_version && request.method() == Method::POST) else {
         return next.run(request).await;
-    }
+    };
 
     let (parts, body) = request.into_parts();
     let Ok(bytes) = to_bytes(body, interceptor.body_limit).await else {
@@ -180,50 +250,57 @@ async fn answer_events(
     };
 
     let rpc = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
-    let method = rpc["method"].as_str().unwrap_or_default();
-
-    if !matches!(
-        method,
-        "events/list" | "events/subscribe" | "events/unsubscribe"
-    ) {
-        return next
-            .run(Request::from_parts(parts, Body::from(bytes)))
-            .await;
-    }
-
     let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+    let params = &rpc["params"];
 
-    // Match rmcp's SEP-2243 rule: routers may act on Mcp-Method alone.
-    if parts
-        .headers
-        .get("mcp-method")
-        .map(|value| value.as_bytes())
-        != Some(method.as_bytes())
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": HEADER_MISMATCH,
-                    "message": "Mcp-Method header must match the body method",
-                },
-            })),
-        )
-            .into_response();
+    if rpc["method"] != routed.as_str() {
+        return header_mismatch(&id, "Mcp-Method header must match the body method");
+    }
+    if routed != "events/list" && mcp_name(&parts.headers).as_deref() != params["name"].as_str() {
+        return header_mismatch(&id, "Mcp-Name header must match params.name");
     }
 
-    let answer = match dispatch(&*interceptor.backend, &parts, method, &rpc["params"]).await {
+    let answer = match dispatch(&*interceptor.backend, &parts, &routed, params).await {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(error) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": error.code, "message": error.message},
-        }),
+        Err(error) => {
+            let mut body = json!({"code": error.code, "message": error.message});
+
+            if let Some(data) = error.data {
+                body["data"] = data;
+            }
+
+            json!({"jsonrpc": "2.0", "id": id, "error": body})
+        }
     };
 
     Json(answer).into_response()
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+/// Reads `Mcp-Name`, decoding the `=?base64?...?=` sentinel form.
+fn mcp_name(headers: &HeaderMap) -> Option<String> {
+    let value = header_text(headers, "mcp-name")?;
+
+    match value
+        .strip_prefix("=?base64?")
+        .and_then(|inner| inner.strip_suffix("?="))
+    {
+        Some(encoded) => String::from_utf8(BASE64_STANDARD.decode(encoded).ok()?).ok(),
+        None => Some(value.to_owned()),
+    }
+}
+
+fn header_mismatch(id: &Value, message: &str) -> Response {
+    let answer = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": HEADER_MISMATCH, "message": message},
+    });
+
+    (StatusCode::BAD_REQUEST, Json(answer)).into_response()
 }
 
 async fn dispatch(
@@ -234,28 +311,19 @@ async fn dispatch(
 ) -> Result<Value, EventsError> {
     if method == "events/list" {
         let events = backend.list(parts).await?;
-        return Ok(json!({"events": events}));
+        return Ok(json!({"resultType": "complete", "events": events}));
     }
 
     let name = params["name"].as_str().unwrap_or_default().to_owned();
-
-    if parts
-        .headers
-        .get("mcp-name")
-        .is_some_and(|header| header.as_bytes() != name.as_bytes())
-    {
-        return Err(EventsError::new(
-            NAME_MISMATCH,
-            "Mcp-Name header does not match event name",
-        ));
-    }
-
     let delivery = &params["delivery"];
     let url = delivery["url"].as_str().unwrap_or_default().to_owned();
 
-    if name.is_empty() || !is_http_url(&url) {
+    if name.is_empty() {
+        return Err(EventsError::invalid_params("params.name is required"));
+    }
+    if !is_https_url(&url) {
         return Err(EventsError::invalid_params(
-            "event name and a valid delivery.url are required",
+            "delivery.url must be an https URL",
         ));
     }
 
@@ -272,16 +340,31 @@ async fn dispatch(
                 },
             )
             .await?;
-        return Ok(json!({}));
+        return Ok(json!({"resultType": "complete"}));
     }
 
-    let secret = delivery["secret"].as_str().unwrap_or_default();
-
-    if delivery["mode"] != "webhook" || secret.is_empty() {
+    if delivery["mode"] != "webhook" {
         return Err(EventsError::invalid_params(
-            "delivery requires mode \"webhook\", url, and secret",
+            "delivery.mode must be \"webhook\"",
         ));
     }
+
+    let secret = delivery["secret"]
+        .as_str()
+        .and_then(WebhookSecret::parse)
+        .ok_or_else(|| {
+            EventsError::invalid_params(
+                "delivery.secret must be whsec_ followed by base64 of 24 to 64 bytes",
+            )
+        })?;
+    let ttl = match params.get("ttlMs") {
+        None => TtlRequest::Default,
+        Some(Value::Null) => TtlRequest::NoExpiry,
+        Some(ttl) => TtlRequest::Millis(
+            ttl.as_u64()
+                .ok_or_else(|| EventsError::invalid_params("ttlMs must be a whole number"))?,
+        ),
+    };
 
     let subscription = backend
         .subscribe(
@@ -290,8 +373,9 @@ async fn dispatch(
                 name,
                 arguments,
                 url,
-                secret: Zeroizing::new(secret.to_owned()),
-                ttl_ms: params["ttlMs"].as_u64(),
+                secret,
+                cursor: params["cursor"].as_str().map(str::to_owned),
+                ttl,
             },
         )
         .await?;
@@ -305,73 +389,161 @@ async fn dispatch(
     }))
 }
 
-fn is_http_url(url: &str) -> bool {
-    url.parse::<Uri>().is_ok_and(|uri| {
-        matches!(uri.scheme_str(), Some("http" | "https")) && uri.authority().is_some()
-    })
+fn is_https_url(url: &str) -> bool {
+    url.parse::<Uri>()
+        .is_ok_and(|uri| uri.scheme_str() == Some("https") && uri.authority().is_some())
 }
 
-/// Signs a webhook body as `sha256=<hex HMAC-SHA256>`.
+/// Signs a webhook as Standard Webhooks `v1,<base64 HMAC-SHA256>` over
+/// `<webhook_id>.<timestamp>.<body>`.
 #[must_use]
-pub fn sign(secret: &[u8], body: &[u8]) -> String {
-    let mut mac =
-        <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("HMAC accepts keys of any length");
+pub fn sign(secret: &WebhookSecret, webhook_id: &str, timestamp: u64, body: &[u8]) -> String {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&secret.0)
+        .expect("HMAC accepts keys of any length");
+    mac.update(format!("{webhook_id}.{timestamp}.").as_bytes());
     mac.update(body);
 
-    format!("sha256={}", hex(&mac.finalize().into_bytes()))
+    format!("v1,{}", BASE64_STANDARD.encode(mac.finalize().into_bytes()))
 }
 
-/// Checks a [`SIGNATURE_HEADER`] value in constant time.
+/// Checks a `webhook-signature` header, which may list several
+/// space-separated signatures, in constant time. Callers should also reject
+/// timestamps more than five minutes old.
 #[must_use]
-pub fn verify(secret: &[u8], body: &[u8], signature: &str) -> bool {
-    sign(secret, body)
-        .as_bytes()
-        .ct_eq(signature.as_bytes())
-        .into()
+pub fn verify(
+    secret: &WebhookSecret,
+    webhook_id: &str,
+    timestamp: u64,
+    body: &[u8],
+    signatures: &str,
+) -> bool {
+    let expected = sign(secret, webhook_id, timestamp, body);
+
+    signatures
+        .split_ascii_whitespace()
+        .any(|signature| bool::from(expected.as_bytes().ct_eq(signature.as_bytes())))
 }
 
-/// Why a webhook did not pass verification.
+/// Which addresses a webhook URL may resolve to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebhookEgress {
+    /// Only globally routable addresses. Use this in production.
+    #[default]
+    PublicOnly,
+    /// Also loopback and private addresses, for local development.
+    AllowPrivate,
+}
+
+/// Why a webhook endpoint did not pass verification.
 #[derive(Debug, Error)]
 pub enum EchoError {
+    #[error("webhook URL is not a valid https URL")]
+    InvalidUrl,
+    #[error("webhook host resolves to a non-public address")]
+    BlockedAddress,
     #[error("webhook request failed: {0}")]
     Request(#[from] reqwest::Error),
     #[error("webhook answered {0}")]
     Status(StatusCode),
     #[error("webhook did not echo the challenge")]
-    WrongChallenge,
-    #[error("no randomness for the challenge: {0}")]
-    Random(String),
+    ChallengeFailed,
+    #[error("no randomness for the challenge")]
+    Random,
 }
 
-/// Posts a signed `verification` challenge to `url` and requires a `2xx`
-/// answer whose JSON body echoes the challenge. The request times out after
-/// 5 seconds.
+impl EchoError {
+    /// The spec's `lastError` category, safe to return to the client.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Request(error) if error.is_timeout() => "timeout",
+            Self::Status(status) if status.is_server_error() => "http_5xx",
+            Self::Status(status) if status.is_client_error() => "http_4xx",
+            Self::Request(_) | Self::InvalidUrl | Self::BlockedAddress | Self::Random => {
+                "connection_refused"
+            }
+            Self::Status(_) | Self::ChallengeFailed => "challenge_failed",
+        }
+    }
+}
+
+/// Maps an echo failure to `InvalidParams` for a disallowed URL, or else
+/// `CallbackEndpointError` (`-32027`) carrying only the failure category.
+impl From<EchoError> for EventsError {
+    fn from(error: EchoError) -> Self {
+        match error {
+            EchoError::InvalidUrl | EchoError::BlockedAddress => {
+                Self::invalid_params(error.to_string())
+            }
+            error => Self {
+                code: CALLBACK_ENDPOINT_ERROR,
+                message: "webhook endpoint verification failed".into(),
+                data: Some(json!({"reason": error.reason()})),
+            },
+        }
+    }
+}
+
+/// POSTs a signed `verification` envelope to `url` and requires a `2xx`
+/// answer whose JSON body echoes the challenge.
+///
+/// The request resolves the host once, refuses non-public addresses under
+/// [`WebhookEgress::PublicOnly`], connects only to the vetted addresses, never
+/// follows redirects, reads at most 4 KiB of the answer, and times out after
+/// 5 seconds. Plain `http` is accepted only with
+/// [`WebhookEgress::AllowPrivate`].
 ///
 /// # Errors
 ///
-/// Returns an error if the request fails, the status is not `2xx`, or the
-/// challenge is missing from the answer.
+/// Returns an error if the URL is not allowed, the request fails, the status
+/// is not `2xx`, or the challenge is not echoed.
 pub async fn send_verification_echo(
-    client: &reqwest::Client,
     url: &str,
     subscription_id: &str,
-    secret: &[u8],
+    secret: &WebhookSecret,
+    egress: WebhookEgress,
 ) -> Result<(), EchoError> {
-    let mut nonce = [0_u8; 24];
-    getrandom::fill(&mut nonce).map_err(|error| EchoError::Random(error.to_string()))?;
-    let challenge = hex(&nonce);
-    let body = json!({
-        "type": "verification",
-        "subscriptionId": subscription_id,
-        "challenge": challenge,
-    })
-    .to_string();
+    let target = reqwest::Url::parse(url).map_err(|_| EchoError::InvalidUrl)?;
+    let (Some(host), Some(port)) = (target.host_str(), target.port_or_known_default()) else {
+        return Err(EchoError::InvalidUrl);
+    };
 
-    let response = client
-        .post(url)
-        .timeout(Duration::from_secs(5))
+    let insecure_allowed = egress == WebhookEgress::AllowPrivate && target.scheme() == "http";
+
+    if target.scheme() != "https" && !insecure_allowed {
+        return Err(EchoError::InvalidUrl);
+    }
+
+    let addresses = resolve(host, port).await?;
+
+    if egress == WebhookEgress::PublicOnly
+        && !addresses.iter().all(|address| is_public(address.ip()))
+    {
+        return Err(EchoError::BlockedAddress);
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(ECHO_TIMEOUT)
+        .resolve_to_addrs(host, &addresses)
+        .build()?;
+    let challenge = random_hex(24)?;
+    let webhook_id = format!("msg_verification_{}", random_hex(16)?);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let body = json!({"type": "verification", "challenge": challenge}).to_string();
+
+    let mut response = client
+        .post(target)
         .header(header::CONTENT_TYPE, "application/json")
-        .header(SIGNATURE_HEADER, sign(secret, body.as_bytes()))
+        .header("webhook-id", &webhook_id)
+        .header("webhook-timestamp", timestamp.to_string())
+        .header(
+            "webhook-signature",
+            sign(secret, &webhook_id, timestamp, body.as_bytes()),
+        )
+        .header(SUBSCRIPTION_ID_HEADER, subscription_id)
         .body(body)
         .send()
         .await?;
@@ -380,15 +552,79 @@ pub async fn send_verification_echo(
         return Err(EchoError::Status(response.status()));
     }
 
-    let echoed: Value = response.json().await?;
+    let mut answer = Vec::new();
 
-    if echoed["challenge"] != challenge.as_str() {
-        return Err(EchoError::WrongChallenge);
+    while let Some(chunk) = response.chunk().await? {
+        if answer.len() + chunk.len() > ECHO_BODY_LIMIT {
+            return Err(EchoError::ChallengeFailed);
+        }
+
+        answer.extend_from_slice(&chunk);
+    }
+
+    let echoed = serde_json::from_slice::<Value>(&answer).unwrap_or_default();
+    let echoed = echoed["challenge"].as_str().unwrap_or_default();
+
+    if !bool::from(echoed.as_bytes().ct_eq(challenge.as_bytes())) {
+        return Err(EchoError::ChallengeFailed);
     }
 
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, EchoError> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| EchoError::InvalidUrl)?
+        .collect();
+
+    if addresses.is_empty() {
+        return Err(EchoError::InvalidUrl);
+    }
+
+    Ok(addresses)
+}
+
+/// Whether `ip` is globally routable, per the IANA special-purpose registries.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (b & 0xc0) == 64)
+                || (a == 198 && (b & 0xfe) == 18))
+        }
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(mapped) => is_public(IpAddr::V4(mapped)),
+            None => {
+                !(ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local())
+            }
+        },
+    }
+}
+
+fn random_hex(bytes: usize) -> Result<String, EchoError> {
+    let mut nonce = vec![0_u8; bytes];
+    getrandom::fill(&mut nonce).map_err(|_| EchoError::Random)?;
+
+    Ok(nonce.iter().map(|byte| format!("{byte:02x}")).collect())
 }

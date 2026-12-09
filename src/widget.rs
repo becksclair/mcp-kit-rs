@@ -232,13 +232,14 @@ impl WidgetAssets {
 async fn serve_asset(State(assets): State<WidgetAssets>, Path(path): Path<String>) -> Response {
     let path = path.trim_start_matches('/');
 
-    if let Some(current) = current_entry_asset_for(path, &assets.entry_assets)
-        && let Some(bytes) = assets.source.get(current)
-    {
-        return asset_response(current, bytes, REVALIDATE);
-    }
-
     let Some(bytes) = assets.source.get(path) else {
+        // Only a missing file is stale; an existing chunk is never remapped.
+        if let Some(current) = current_entry_asset_for(path, &assets.entry_assets)
+            && let Some(bytes) = assets.source.get(current)
+        {
+            return asset_response(current, bytes, REVALIDATE);
+        }
+
         return (
             StatusCode::NOT_FOUND,
             [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
@@ -246,7 +247,7 @@ async fn serve_asset(State(assets): State<WidgetAssets>, Path(path): Path<String
             .into_response();
     };
 
-    let cache = if !path.ends_with(".html") && split_hash(path).is_some() {
+    let cache = if !path.ends_with(".html") && hash_splits(path).next().is_some() {
         IMMUTABLE
     } else {
         REVALIDATE
@@ -273,37 +274,41 @@ fn asset_response(path: &str, bytes: Cow<'static, [u8]>, cache: &'static str) ->
 
 /// Maps a stale hashed entry request from an earlier deploy, such as
 /// `assets/index-OLD12345.js`, to the current build's entry of the same name
-/// and extension. Returns `None` for current files and non-entry files.
+/// and extension. A hash may contain `-`, so every reading of the name is
+/// tried. Returns `None` for current files and non-entry files.
 #[must_use]
 pub fn current_entry_asset_for<'a>(requested: &str, entry_assets: &'a [String]) -> Option<&'a str> {
     let requested = requested.trim_start_matches('/');
-    let family = entry_family(requested)?;
 
     entry_assets
         .iter()
         .map(|entry| entry.trim_start_matches('/'))
-        .find(|entry| *entry != requested && entry_family(entry) == Some(family))
+        .find(|entry| {
+            *entry != requested
+                && entry_splits(requested)
+                    .any(|family| entry_splits(entry).any(|own| own == family))
+        })
 }
 
-/// The `(name, extension)` of a hashed `.js` or `.css` entry file.
-fn entry_family(path: &str) -> Option<(&str, &str)> {
-    split_hash(path).filter(|(_, extension)| matches!(*extension, "js" | "css"))
+/// Every `(name, extension)` reading of a hashed `.js` or `.css` entry file.
+fn entry_splits(path: &str) -> impl Iterator<Item = (&str, &str)> {
+    hash_splits(path).filter(|(_, extension)| matches!(*extension, "js" | "css"))
 }
 
-/// Splits `name-HASH.ext` into `(name, ext)` when the hash has at least six
-/// `[A-Za-z0-9_-]` characters, taking the longest possible name.
-fn split_hash(path: &str) -> Option<(&str, &str)> {
-    let (stem, extension) = path.rsplit_once('.')?;
+/// Every way to read `path` as `name-HASH.ext`, where the hash has at least
+/// six `[A-Za-z0-9_-]` characters. Bundler hashes may contain `-`, so one file
+/// can have several readings.
+fn hash_splits(path: &str) -> impl Iterator<Item = (&str, &str)> {
+    let (stem, extension) = path.rsplit_once('.').unwrap_or((path, ""));
     let hash_byte = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
 
     stem.match_indices('-')
-        .rev()
         .map(|(index, _)| index)
-        .find(|&index| {
+        .filter(move |&index| {
             let hash = &stem[index + 1..];
-            hash.len() >= 6 && hash.bytes().all(hash_byte)
+            !extension.is_empty() && hash.len() >= 6 && hash.bytes().all(hash_byte)
         })
-        .map(|index| (&stem[..index], extension))
+        .map(move |index| (&stem[..index], extension))
 }
 
 fn content_type(path: &str) -> &'static str {
