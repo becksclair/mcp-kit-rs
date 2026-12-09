@@ -1,0 +1,29 @@
+[package]
+name = "mcp-kit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+description = "Composable stateless MCP HTTP server components"
+publish = false
+
+[lib]
+name = "mcp_kit"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+axum = "0.8.9"
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+serde = { version = "1", features = ["derive", "rc"] }
+thiserror = "2"
+tokio = { version = "1", features = ["net"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["macros", "schemars"] }
+# Keep tool macro expansions compatible with the rmcp server API.
+rmcp-macros = "=3.12.1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
