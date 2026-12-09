@@ -422,7 +422,7 @@ struct Receiver {
 }
 
 /// Verifies a Standard Webhooks POST, then echoes the challenge, a wrong
-/// challenge, or an oversized body depending on the path.
+/// challenge, or an oversized body, redirects, or stalls depending on the path.
 async fn receive(
     State(receiver): State<Receiver>,
     uri: axum::http::Uri,
@@ -455,6 +455,10 @@ async fn receive(
         "/huge" => Json(json!({"challenge": envelope["challenge"], "pad": "x".repeat(8192)}))
             .into_response(),
         "/redirect" => (StatusCode::TEMPORARY_REDIRECT, [("location", "/hook")]).into_response(),
+        "/stall" => {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         _ => Json(json!({"challenge": envelope["challenge"]})).into_response(),
     }
 }
@@ -503,6 +507,7 @@ async fn verification_echo_signs_with_standard_webhooks_and_checks_the_echo() {
         4,
         "the redirect is never followed"
     );
+    assert_eq!(echo("/stall").await.unwrap_err().reason(), "timeout");
 }
 
 #[tokio::test]
@@ -516,6 +521,13 @@ async fn verification_echo_refuses_private_addresses_and_plain_http_by_default()
         "https://[::1]/hook".to_owned(),
         "https://10.1.2.3/hook".to_owned(),
         "https://[::ffff:192.168.1.1]/hook".to_owned(),
+        "https://[fc00::1]/hook".to_owned(),
+        "https://[2001::1]/hook".to_owned(),
+        "https://[2001:db8::1]/hook".to_owned(),
+        "https://[2002:c0a8:101::1]/hook".to_owned(),
+        "https://[64:ff9b::a00:1]/hook".to_owned(),
+        "https://192.0.0.8/hook".to_owned(),
+        "https://192.88.99.1/hook".to_owned(),
     ] {
         let error =
             events::send_verification_echo(&url, "sub_1", &secret, WebhookEgress::PublicOnly)
@@ -529,6 +541,40 @@ async fn verification_echo_refuses_private_addresses_and_plain_http_by_default()
     assert!(receiver.seen.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn verification_echo_reports_an_unresolvable_host_as_a_callback_error() {
+    let secret = WebhookSecret::parse(VECTOR_SECRET).unwrap();
+    let error = events::send_verification_echo(
+        "https://mcp-kit-echo.invalid/hook",
+        "sub_1",
+        &secret,
+        WebhookEgress::PublicOnly,
+    )
+    .await
+    .unwrap_err();
+    let rpc = EventsError::from(error);
+
+    assert_eq!(rpc.code, -32027);
+    assert_eq!(rpc.data, Some(json!({"reason": "connection_refused"})));
+}
+
+#[test]
+fn exports_a_webhook_secret_that_parses_back() {
+    let secret = WebhookSecret::parse(VECTOR_SECRET).unwrap();
+    let exported = secret.expose();
+
+    assert_eq!(exported.as_str(), VECTOR_SECRET);
+    assert_eq!(
+        events::sign(
+            &WebhookSecret::parse(&exported).unwrap(),
+            VECTOR_ID,
+            VECTOR_TIMESTAMP,
+            VECTOR_BODY
+        ),
+        VECTOR_SIGNATURE
+    );
+}
+
 #[test]
 fn reports_echo_failures_as_callback_errors_without_details() {
     let error = EventsError::from(EchoError::ChallengeFailed);
@@ -538,5 +584,9 @@ fn reports_echo_failures_as_callback_errors_without_details() {
     assert_eq!(
         EventsError::from(EchoError::Status(StatusCode::BAD_GATEWAY)).data,
         Some(json!({"reason": "http_5xx"}))
+    );
+    assert_eq!(
+        EventsError::from(EchoError::Timeout).data,
+        Some(json!({"reason": "timeout"}))
     );
 }

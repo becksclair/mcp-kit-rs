@@ -83,6 +83,18 @@ impl WebhookSecret {
 
         (24..=64).contains(&key.len()).then(|| Self(key))
     }
+
+    /// The `whsec_` form that [`WebhookSecret::parse`] accepts, for a backend
+    /// that persists subscriptions.
+    #[must_use]
+    pub fn expose(&self) -> Zeroizing<String> {
+        // Sized up front so no reallocation leaves an unwiped copy behind.
+        let mut exported = Zeroizing::new(String::with_capacity(6 + self.0.len().div_ceil(3) * 4));
+        exported.push_str("whsec_");
+        BASE64_STANDARD.encode_string(&*self.0, &mut exported);
+
+        exported
+    }
 }
 
 impl std::fmt::Debug for WebhookSecret {
@@ -441,6 +453,10 @@ pub enum EchoError {
     InvalidUrl,
     #[error("webhook host resolves to a non-public address")]
     BlockedAddress,
+    #[error("webhook host did not resolve")]
+    Unresolved,
+    #[error("webhook endpoint did not answer in time")]
+    Timeout,
     #[error("webhook request failed: {0}")]
     Request(#[from] reqwest::Error),
     #[error("webhook answered {0}")]
@@ -456,12 +472,14 @@ impl EchoError {
     #[must_use]
     pub fn reason(&self) -> &'static str {
         match self {
-            Self::Request(error) if error.is_timeout() => "timeout",
+            Self::Timeout => "timeout",
             Self::Status(status) if status.is_server_error() => "http_5xx",
             Self::Status(status) if status.is_client_error() => "http_4xx",
-            Self::Request(_) | Self::InvalidUrl | Self::BlockedAddress | Self::Random => {
-                "connection_refused"
-            }
+            Self::Request(_)
+            | Self::InvalidUrl
+            | Self::BlockedAddress
+            | Self::Unresolved
+            | Self::Random => "connection_refused",
             Self::Status(_) | Self::ChallengeFailed => "challenge_failed",
         }
     }
@@ -488,16 +506,27 @@ impl From<EchoError> for EventsError {
 /// answer whose JSON body echoes the challenge.
 ///
 /// The request resolves the host once, refuses non-public addresses under
-/// [`WebhookEgress::PublicOnly`], connects only to the vetted addresses, never
-/// follows redirects, reads at most 4 KiB of the answer, and times out after
-/// 5 seconds. Plain `http` is accepted only with
-/// [`WebhookEgress::AllowPrivate`].
+/// [`WebhookEgress::PublicOnly`], connects only to the vetted addresses
+/// without a proxy, never follows redirects, and reads at most 4 KiB of the
+/// answer. Resolution, the request, and the answer share one 5-second
+/// deadline. Plain `http` is accepted only with [`WebhookEgress::AllowPrivate`].
 ///
 /// # Errors
 ///
 /// Returns an error if the URL is not allowed, the request fails, the status
 /// is not `2xx`, or the challenge is not echoed.
 pub async fn send_verification_echo(
+    url: &str,
+    subscription_id: &str,
+    secret: &WebhookSecret,
+    egress: WebhookEgress,
+) -> Result<(), EchoError> {
+    tokio::time::timeout(ECHO_TIMEOUT, echo(url, subscription_id, secret, egress))
+        .await
+        .map_err(|_| EchoError::Timeout)?
+}
+
+async fn echo(
     url: &str,
     subscription_id: &str,
     secret: &WebhookSecret,
@@ -524,7 +553,7 @@ pub async fn send_verification_echo(
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(ECHO_TIMEOUT)
+        .no_proxy()
         .resolve_to_addrs(host, &addresses)
         .build()?;
     let challenge = random_hex(24)?;
@@ -581,21 +610,24 @@ async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, EchoError> {
 
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|_| EchoError::InvalidUrl)?
+        .map_err(|_| EchoError::Unresolved)?
         .collect();
 
     if addresses.is_empty() {
-        return Err(EchoError::InvalidUrl);
+        return Err(EchoError::Unresolved);
     }
 
     Ok(addresses)
 }
 
 /// Whether `ip` is globally routable, per the IANA special-purpose registries.
+/// IPv6 is allowlisted to global unicast `2000::/3`, minus the IETF protocol
+/// block `2001::/23` (Teredo included), documentation `2001:db8::/32`, and
+/// 6to4 `2002::/16`, which could tunnel to a private IPv4 address.
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
+            let [a, b, c, _] = ip.octets();
 
             !(ip.is_private()
                 || ip.is_loopback()
@@ -607,18 +639,22 @@ fn is_public(ip: IpAddr) -> bool {
                 || a == 0
                 || a >= 240
                 || (a == 100 && (b & 0xc0) == 64)
-                || (a == 198 && (b & 0xfe) == 18))
+                || (a == 198 && (b & 0xfe) == 18)
+                || (a, b, c) == (192, 0, 0)
+                || (a, b, c) == (192, 88, 99))
         }
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-            Some(mapped) => is_public(IpAddr::V4(mapped)),
-            None => {
-                !(ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-                    || ip.is_unique_local()
-                    || ip.is_unicast_link_local())
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(mapped));
             }
-        },
+
+            let [first, second, ..] = ip.segments();
+
+            (first & 0xe000) == 0x2000
+                && !(first == 0x2001 && second < 0x0200)
+                && !(first == 0x2001 && second == 0x0db8)
+                && first != 0x2002
+        }
     }
 }
 

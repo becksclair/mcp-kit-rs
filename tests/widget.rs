@@ -61,6 +61,26 @@ fn remaps_only_stale_hashed_entries_to_the_current_build() {
 }
 
 #[test]
+fn remaps_stale_entries_to_the_most_specific_name_in_any_order() {
+    let index = "assets/index-Cur12345.js".to_owned();
+    let admin = "assets/index-admin-New12345.js".to_owned();
+
+    for entries in [
+        [index.clone(), admin.clone()],
+        [admin.clone(), index.clone()],
+    ] {
+        assert_eq!(
+            current_entry_asset_for("assets/index-admin-Old00001.js", &entries),
+            Some(admin.as_str())
+        );
+        assert_eq!(
+            current_entry_asset_for("assets/index-Old00001.js", &entries),
+            Some(index.as_str())
+        );
+    }
+}
+
+#[test]
 fn publishes_matching_mcp_apps_and_openai_csp_metadata() {
     let csp = WidgetCsp::new("https://Tidal.Example.com/ignored/path")
         .unwrap()

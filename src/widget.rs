@@ -18,7 +18,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, cmp::Reverse, collections::HashMap, sync::Arc};
 
 use axum::{
     Router,
@@ -275,7 +275,9 @@ fn asset_response(path: &str, bytes: Cow<'static, [u8]>, cache: &'static str) ->
 /// Maps a stale hashed entry request from an earlier deploy, such as
 /// `assets/index-OLD12345.js`, to the current build's entry of the same name
 /// and extension. A hash may contain `-`, so every reading of the name is
-/// tried. Returns `None` for current files and non-entry files.
+/// tried, and the longest matching name wins: a stale `index-admin-OLD.js`
+/// maps to `index-admin-NEW.js`, never to `index-NEW.js`. Returns `None` for
+/// current files and non-entry files.
 #[must_use]
 pub fn current_entry_asset_for<'a>(requested: &str, entry_assets: &'a [String]) -> Option<&'a str> {
     let requested = requested.trim_start_matches('/');
@@ -283,11 +285,17 @@ pub fn current_entry_asset_for<'a>(requested: &str, entry_assets: &'a [String]) 
     entry_assets
         .iter()
         .map(|entry| entry.trim_start_matches('/'))
-        .find(|entry| {
-            *entry != requested
-                && entry_splits(requested)
-                    .any(|family| entry_splits(entry).any(|own| own == family))
+        .filter(|entry| *entry != requested)
+        .filter_map(|entry| {
+            let family = entry_splits(requested)
+                .filter(|family| entry_splits(entry).any(|own| own == *family))
+                .map(|(name, _)| name.len())
+                .max()?;
+
+            Some(((family, Reverse(entry.len())), entry))
         })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, entry)| entry)
 }
 
 /// Every `(name, extension)` reading of a hashed `.js` or `.css` entry file.
