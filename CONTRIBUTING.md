@@ -33,6 +33,12 @@ and example with `required-features` in [Cargo.toml](Cargo.toml). `just lint`
 runs Clippy with no features, the default features, and all features, so all
 three must stay warning-free.
 
+When bumping `rmcp`, update all three exact `=X.Y.Z` pins in lockstep
+(`[dependencies].rmcp`, `[dependencies].rmcp-macros`, and
+`[dev-dependencies].rmcp`) and refresh `Cargo.lock`;
+[the lockstep test](tests/rmcp_lockstep.rs) rejects version drift or a missing
+`rmcp-macros` pin under `http`.
+
 For an HTTP behavior, start with the [socket integration test](tests/http.rs).
 Bind `127.0.0.1:0`, exercise the public route through an HTTP client, and check
 the response. Pass a cancellation token and an explicit drain timeout to

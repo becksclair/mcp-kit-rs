@@ -13,8 +13,10 @@ verifies its tokens.
 | `widget` | no | `mcp_kit::widget` | `ui://` resource metadata, dual MCP Apps and ChatGPT CSP, hashed asset serving with stale-entry remapping |
 | `events` | no (implies `auth`) | `mcp_kit::events` | `io.modelcontextprotocol/events` (`2026-07-28`) webhook subscriptions, Standard Webhooks signing, SSRF-hardened verification echo |
 
-`--no-default-features` builds an empty crate. TLS uses rustls; nothing links
-OpenSSL.
+`--no-default-features` builds an empty crate. The `http` feature exact-pins
+both `rmcp` and `rmcp-macros` together so callers enabling `rmcp`'s `macros`
+feature do not need a separate `rmcp-macros` pin in their own `Cargo.toml`.
+TLS uses rustls; nothing links OpenSSL.
 
 ## Protect a server with sky-auth
 
