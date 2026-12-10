@@ -12,18 +12,92 @@ name = "mcp_kit"
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+default = ["http", "auth"]
+http = [
+    "dep:axum",
+    "dep:http-body",
+    "dep:rmcp",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:tracing",
+]
+auth = [
+    "http",
+    "dep:jsonwebtoken",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:zeroize",
+]
+widget = ["http"]
+events = [
+    "auth",
+    "dep:base64",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:reqwest",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:zeroize",
+]
+
 [dependencies]
-axum = "0.8.9"
-rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
-serde = { version = "1", features = ["derive", "rc"] }
-thiserror = "2"
-tokio = { version = "1", features = ["net"] }
-tokio-util = "0.7"
+axum = { version = "0.8.9", optional = true }
+base64 = { version = "0.23.1", optional = true }
+getrandom = { version = "0.4.4", optional = true }
+hmac = { version = "0.13.0", optional = true }
+http-body = { version = "1.1.0", optional = true }
+# Share aws-lc-rs with reqwest's rustls stack; neither pulls in OpenSSL.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"], optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "rustls"], optional = true }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"], optional = true }
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11.3", optional = true }
+subtle = { version = "2.6.1", optional = true }
+thiserror = { version = "2", optional = true }
+tokio = { version = "1", features = ["macros", "net", "signal", "sync", "time"], optional = true }
+tokio-util = { version = "0.7", optional = true }
+tracing = { version = "0.1.44", optional = true }
+zeroize = { version = "1.9.2", optional = true }
 
 [dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
+axum = "0.8.9"
+futures-util = "0.3"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "json"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["macros", "schemars"] }
 # Keep tool macro expansions compatible with the rmcp server API.
 rmcp-macros = "=3.12.1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+
+[[example]]
+name = "ping"
+required-features = ["http"]
+
+[[example]]
+name = "protected"
+required-features = ["auth"]
+
+[[test]]
+name = "http"
+required-features = ["http"]
+
+[[test]]
+name = "auth"
+required-features = ["auth"]
+
+[[test]]
+name = "widget"
+required-features = ["widget"]
+
+[[test]]
+name = "events"
+required-features = ["events"]

@@ -1,10 +1,56 @@
 # mcp-kit-rs
 
-Composable Rust components for stateless MCP resource servers. The HTTP module
-provides an Axum router with `POST /mcp` and `GET /healthz`. MCP handlers use
-rmcp's `#[tool_router]`. OAuth issuance belongs to
-[sky-auth](https://auth.heliasar.com), and this foundation serves unauthenticated
-requests for local development.
+Composable Rust components for stateless MCP resource servers. Callers keep
+their tools in rmcp's `#[tool_router]`; `mcp-kit` supplies the HTTP front door,
+bearer-token verification, widget hosting, and MCP Events plumbing around them.
+OAuth issuance belongs to [sky-auth](https://auth.heliasar.com). This crate only
+verifies its tokens.
+
+| Feature | Default | Module | Provides |
+| --- | --- | --- | --- |
+| `http` | yes | `mcp_kit::http` | `POST /mcp`, `GET /healthz`, `Host` allowlist, concurrency cap, body-inclusive timeout, security headers, request logs, `TCP_NODELAY`, bounded shutdown drain |
+| `auth` | yes | `mcp_kit::auth` | RFC 9728 metadata, RFC 6750 challenges, JWKS JWT (`EdDSA`, `RS256`), RFC 7662 introspection, static tokens, `CompositeVerifier` |
+| `widget` | no | `mcp_kit::widget` | `ui://` resource metadata, dual MCP Apps and ChatGPT CSP, hashed asset serving with stale-entry remapping |
+| `events` | no (implies `auth`) | `mcp_kit::events` | `io.modelcontextprotocol/events` (`2026-07-28`) webhook subscriptions, Standard Webhooks signing, SSRF-hardened verification echo |
+
+`--no-default-features` builds an empty crate. TLS uses rustls; nothing links
+OpenSSL.
+
+## Protect a server with sky-auth
+
+sky-auth signs `EdDSA` access tokens whose `aud` is the protected resource,
+`<public base URL>/mcp`. Point a `JwtVerifier` at the issuer and hand it to the
+HTTP config. The full program is [the protected example](examples/protected.rs).
+
+```rust,ignore
+const ISSUER: &str = "https://auth.heliasar.com";
+let public = "https://tidal.heliasar.com";
+
+let config = HttpConfig::new("tidal", env!("CARGO_PKG_VERSION"))?.with_public_base_url(public)?;
+let verifier = JwtVerifier::new(JwtConfig::new(ISSUER, config.resource_url().unwrap()))?;
+let auth = ResourceServer::new(ISSUER, verifier).with_required_scopes(["tidal"]);
+let config = config.with_auth(auth)?;
+let router = http::router(config, || Ok(Tidal::new()));
+http::serve_until_signal(TcpListener::bind("127.0.0.1:3000").await?, router, http::DEFAULT_DRAIN_TIMEOUT).await?;
+```
+
+That serves:
+
+- `POST /mcp`, which requires a bearer token. Tools read the verified
+  `AuthContext` from `Extension<http::request::Parts>`.
+- `GET /.well-known/oauth-protected-resource` and
+  `GET /.well-known/oauth-protected-resource/mcp`, which serve RFC 9728 metadata.
+- `GET /healthz`.
+
+Missing or invalid tokens receive `401` with
+`WWW-Authenticate: Bearer resource_metadata="<public>/.well-known/oauth-protected-resource/mcp"`.
+Tokens without a required scope receive `403 insufficient_scope`. When the JWKS
+cannot be fetched and no key is cached, requests receive `503`, never `401`.
+
+Wrap verifiers in `CompositeVerifier` to accept script keys alongside JWTs.
+The chain moves on only when a verifier answers `InvalidToken`, so an issuer
+outage is never retried against static keys. Use `IntrospectionVerifier`
+instead of `JwtVerifier` when revocation must take effect immediately.
 
 ## Setup
 
@@ -63,7 +109,11 @@ curl -fsS http://127.0.0.1:3000/mcp \
 
 The result contains `"content":[{"type":"text","text":"pong"}]`. A
 `GET` or `DELETE` to `/mcp` returns `405 Method Not Allowed` with
-`Allow: POST`. Press Ctrl-C to stop the server.
+`Allow: POST`.
+
+A request whose `Host` is neither a loopback name nor the public host receives
+`403`. Press Ctrl-C or send `SIGTERM` to stop the server; in-flight requests get
+750 ms to finish.
 
 See [the ping example](examples/ping.rs) for router and listener setup, and
 [CONTRIBUTING.md](CONTRIBUTING.md) to extend it.

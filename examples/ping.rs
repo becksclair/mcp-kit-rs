@@ -5,7 +5,6 @@ use rmcp::{
     tool, tool_handler, tool_router,
 };
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
 
 struct Ping;
 
@@ -28,21 +27,9 @@ impl ServerHandler for Ping {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = HttpConfig::new("ping", env!("CARGO_PKG_VERSION"))?;
     let listener = TcpListener::bind("127.0.0.1:3000").await?;
-    let shutdown = CancellationToken::new();
     let router = http::router(config, || Ok(Ping));
     println!("Listening on http://{}", listener.local_addr()?);
 
-    let server = http::serve(listener, router, shutdown.clone());
-    tokio::pin!(server);
-
-    tokio::select! {
-        result = &mut server => result?,
-        result = tokio::signal::ctrl_c() => {
-            result?;
-            shutdown.cancel();
-            server.await?;
-        }
-    }
-
+    http::serve_until_signal(listener, router, http::DEFAULT_DRAIN_TIMEOUT).await?;
     Ok(())
 }

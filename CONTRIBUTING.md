@@ -7,17 +7,39 @@ Validate workflow edits with `actionlint`.
 
 ## Where to add a behavior
 
-The [HTTP module](src/http.rs) owns service identity, the Axum routes, the rmcp
-transport, and listener shutdown. The caller owns its MCP handler and tool
-definitions. Follow the [ping example](examples/ping.rs) to add a tool through
-rmcp or merge a caller-owned Axum router with `http::router` before calling
-`http::serve`. For example, a caller can add its own `GET /version` route
-without putting application-specific behavior in `mcp-kit`.
+Each module sits behind a Cargo feature and owns one concern.
+
+- [`http`](src/http.rs) owns service identity, the Axum routes, the rmcp
+  transport, the front-door middleware (`Host` allowlist, concurrency cap,
+  deadline, security headers, request log), and listener shutdown.
+- [`auth`](src/auth/mod.rs) owns bearer verification for `/mcp` and RFC 9728
+  metadata. Verifiers live in their own files under `src/auth/`. Token issuance
+  stays in sky-auth.
+- [`widget`](src/widget.rs) owns widget resource metadata and asset serving.
+- [`events`](src/events.rs) owns the `io.modelcontextprotocol/events` methods,
+  Standard Webhooks signing, and the verification echo. rmcp still answers
+  `server/discover`. Check changes against the
+  [extension spec](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx).
+
+The caller owns its MCP handler and tool definitions. Follow the
+[ping example](examples/ping.rs) to add a tool through rmcp. Pass caller-owned
+Axum routes to `HttpConfig::merge` so they run behind the same front door. For
+example, a caller can add its own `GET /version` route without putting
+application-specific behavior in `mcp-kit`. Routes merged into the finished
+router afterward skip the front door.
+
+New behavior goes behind the narrowest feature that needs it. Gate each test
+and example with `required-features` in [Cargo.toml](Cargo.toml). `just lint`
+runs Clippy with no features, the default features, and all features, so all
+three must stay warning-free.
 
 For an HTTP behavior, start with the [socket integration test](tests/http.rs).
 Bind `127.0.0.1:0`, exercise the public route through an HTTP client, and check
-the response. Pass a cancellation token to `http::serve` to drain requests
-on shutdown.
+the response. Pass a cancellation token and an explicit drain timeout to
+`http::serve` so shutdown tests stay deterministic. Auth tests in
+[tests/auth.rs](tests/auth.rs) run a local mock issuer that serves a JWKS built
+from the throwaway keys in `tests/fixtures`. Flip its `down` flag to simulate
+an outage, and set `JwtConfig::with_min_refresh_interval` instead of sleeping.
 
 ## Semantic spacing
 

@@ -1,5 +1,16 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    io::Write,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    routing::get,
+};
 use mcp_kit::http::{self, ConfigError, HttpConfig};
 use reqwest::{Client, Method, StatusCode, header};
 use rmcp::{
@@ -9,9 +20,10 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Notify,
-    task::yield_now,
+    task::{JoinHandle, yield_now},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -40,32 +52,80 @@ impl ServerHandler for TestTools {
     }
 }
 
-#[tokio::test]
-async fn serves_health_and_stateless_mcp_over_tcp() {
-    let shutdown = CancellationToken::new();
-    let config = HttpConfig::new("test-mcp", "1.2.3").unwrap();
-    let tools = TestTools::default();
-    let handler = tools.clone();
-    let router = http::router(config, move || Ok(handler.clone()));
+struct Server {
+    address: SocketAddr,
+    base: String,
+    shutdown: CancellationToken,
+    task: JoinHandle<std::io::Result<()>>,
+}
+
+async fn start(router: Router) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let base = format!("http://{address}");
-    let server = tokio::spawn(http::serve(listener, router, shutdown.clone()));
-    let client = Client::builder()
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(http::serve(
+        listener,
+        router,
+        shutdown.clone(),
+        Duration::from_secs(5),
+    ));
+
+    Server {
+        address,
+        base: format!("http://{address}"),
+        shutdown,
+        task,
+    }
+}
+
+fn client() -> Client {
+    Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
+        .unwrap()
+}
+
+fn tool_call(client: &Client, base: &str) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{base}/mcp"))
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(
+            "mcp-protocol-version",
+            ProtocolVersion::LATEST_WITH_INITIALIZE.as_str(),
+        )
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "ping", "arguments": {}}
+        }))
+}
+
+#[tokio::test]
+async fn serves_health_and_stateless_mcp_over_tcp() {
+    let config = HttpConfig::new("test-mcp", "1.2.3").unwrap();
+    let tools = TestTools::default();
+    let handler = tools.clone();
+    let server = start(http::router(config, move || Ok(handler.clone()))).await;
+    let client = client();
+
+    let health = client
+        .get(format!("{}/healthz", server.base))
+        .send()
+        .await
         .unwrap();
 
-    let health = client.get(format!("{base}/healthz")).send().await.unwrap();
-
     assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(health.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(health.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(health.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         health.json::<Value>().await.unwrap(),
         json!({"ok": true, "service": "test-mcp", "version": "1.2.3"})
     );
 
-    let mcp_url = format!("{base}/mcp");
+    let mcp_url = format!("{}/mcp", server.base);
     let protocol = ProtocolVersion::LATEST_WITH_INITIALIZE.as_str();
     let initialized = client
         .post(&mcp_url)
@@ -86,6 +146,7 @@ async fn serves_health_and_stateless_mcp_over_tcp() {
 
     assert_eq!(initialized.status(), StatusCode::OK);
     assert!(initialized.headers().get("mcp-session-id").is_none());
+    assert_eq!(initialized.headers()[header::CACHE_CONTROL], "no-store");
     let initialized: Value = initialized.json().await.unwrap();
 
     assert_eq!(initialized["id"], 1);
@@ -107,24 +168,14 @@ async fn serves_health_and_stateless_mcp_over_tcp() {
         assert_eq!(response.headers()[header::ALLOW], "POST", "{method}");
     }
 
-    let request = client
-        .post(&mcp_url)
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("mcp-protocol-version", protocol)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "ping", "arguments": {}}
-        }));
-    let pending = tokio::spawn(request.send());
+    let pending = tokio::spawn(tool_call(&client, &server.base).send());
     timeout(Duration::from_secs(5), tools.started.notified())
         .await
         .unwrap();
 
-    shutdown.cancel();
+    server.shutdown.cancel();
     timeout(Duration::from_secs(5), async {
-        while TcpStream::connect(address).await.is_ok() {
+        while TcpStream::connect(server.address).await.is_ok() {
             yield_now().await;
         }
     })
@@ -143,18 +194,320 @@ async fn serves_health_and_stateless_mcp_over_tcp() {
         json!([{"type": "text", "text": "pong"}])
     );
 
-    timeout(Duration::from_secs(5), server)
+    timeout(Duration::from_secs(5), server.task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
 }
 
+#[tokio::test]
+async fn admits_only_public_loopback_and_extra_hosts() {
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_public_base_url("https://MCP.example.com")
+        .unwrap()
+        .with_allowed_hosts(["mcp.internal"]);
+    let server = start(http::router(config, || Ok(TestTools::default()))).await;
+    let client = client();
+    let url = format!("{}/healthz", server.base);
+
+    for host in [
+        "mcp.example.com",
+        "MCP.EXAMPLE.COM:443",
+        "localhost:3000",
+        "[::1]:3000",
+        "mcp.internal",
+    ] {
+        let response = client
+            .get(&url)
+            .header(header::HOST, host)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK, "{host}");
+    }
+
+    for host in ["evil.example.com", "mcp.example.com.evil.test"] {
+        let response = client
+            .get(&url)
+            .header(header::HOST, host)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host}");
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+    }
+
+    let rebound_mcp = tool_call(&client, &server.base)
+        .header(header::HOST, "evil.example.com")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(rebound_mcp.status(), StatusCode::FORBIDDEN);
+}
+
 #[test]
-fn rejects_empty_or_whitespace_only_identity() {
+fn rejects_invalid_identity_and_public_base_url() {
     let blank_service = HttpConfig::new(" \t", "1.2.3").unwrap_err();
     let empty_version = HttpConfig::new("test-mcp", "").unwrap_err();
 
     assert_eq!(blank_service, ConfigError::EmptyService);
     assert_eq!(empty_version, ConfigError::EmptyVersion);
+
+    for url in [
+        "mcp.example.com",
+        "ftp://mcp.example.com",
+        "https://mcp.example.com/mcp",
+        "https://mcp.example.com/?a=b",
+        "https://user@mcp.example.com",
+    ] {
+        let error = HttpConfig::new("test-mcp", "1.2.3")
+            .unwrap()
+            .with_public_base_url(url)
+            .unwrap_err();
+
+        assert_eq!(error, ConfigError::InvalidPublicBaseUrl, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn rejects_requests_over_the_concurrency_cap() {
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_max_concurrent_requests(1);
+    let tools = TestTools::default();
+    let handler = tools.clone();
+    let server = start(http::router(config, move || Ok(handler.clone()))).await;
+    let client = client();
+
+    let pending = tokio::spawn(tool_call(&client, &server.base).send());
+    timeout(Duration::from_secs(5), tools.started.notified())
+        .await
+        .unwrap();
+    let busy = client
+        .get(format!("{}/healthz", server.base))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(
+        busy.json::<Value>().await.unwrap(),
+        json!({"error": "server_busy"})
+    );
+
+    tools.finish.notify_one();
+    let finished = pending.await.unwrap().unwrap();
+    finished.bytes().await.unwrap();
+    let health = client
+        .get(format!("{}/healthz", server.base))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(health.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn times_out_slow_request_bodies_and_endless_responses() {
+    let endless = Router::new().route(
+        "/stream",
+        get(|| async {
+            Body::from_stream(futures_util::stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Some((Ok::<_, Infallible>(Bytes::from_static(b"tick\n")), ()))
+            }))
+        }),
+    );
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_request_timeout(Duration::from_millis(300))
+        .merge(endless);
+    let server = start(http::router(config, || Ok(TestTools::default()))).await;
+
+    let started = Instant::now();
+    let mut stream = TcpStream::connect(server.address).await.unwrap();
+    stream
+        .write_all(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+              Accept: application/json, text/event-stream\r\nContent-Length: 100\r\n\r\n{\"jsonrpc\"",
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+
+    assert!(
+        response.starts_with("HTTP/1.1 504"),
+        "unexpected response: {response}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(300));
+
+    let started = Instant::now();
+    let body = client()
+        .get(format!("{}/stream", server.base))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(body.starts_with(b"tick\n"));
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_oversized_mcp_bodies() {
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_body_limit(64);
+    let server = start(http::router(config, || Ok(TestTools::default()))).await;
+
+    let response = client()
+        .post(format!("{}/mcp", server.base))
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(format!(r#"{{"padding":"{}"}}"#, "x".repeat(1024)))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn serves_a_configured_logo_with_its_own_cache_policy() {
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_logo(&b"\x89PNG fake"[..]);
+    let server = start(http::router(config, || Ok(TestTools::default()))).await;
+
+    let logo = client()
+        .get(format!("{}/logo.png", server.base))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(logo.status(), StatusCode::OK);
+    assert_eq!(logo.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        logo.headers()[header::CACHE_CONTROL],
+        "public, max-age=86400"
+    );
+    assert_eq!(logo.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(&logo.bytes().await.unwrap()[..], b"\x89PNG fake");
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn logs_each_request_with_a_redacted_path_and_cf_ray() {
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_path_redactor(|path| path.replace("s3cret", "[redacted]"));
+    let server = start(http::router(config, || Ok(TestTools::default()))).await;
+
+    let response = client()
+        .get(format!("{}/links/s3cret?token=also-secret", server.base))
+        .header("cf-ray", "8f1e2d3c4b5a6978-SJC")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+
+    assert!(logs.contains("http request"), "{logs}");
+    assert!(logs.contains("method=GET"), "{logs}");
+    assert!(logs.contains("path=/links/[redacted]"), "{logs}");
+    assert!(logs.contains("status=404"), "{logs}");
+    assert!(logs.contains("elapsed_ms="), "{logs}");
+    assert!(logs.contains("cf_ray=\"8f1e2d3c4b5a6978-SJC\""), "{logs}");
+    assert!(!logs.contains("secret"), "{logs}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_until_signal_drains_on_sigterm() {
+    let config = HttpConfig::new("test-mcp", "1.2.3").unwrap();
+    let tools = TestTools::default();
+    let handler = tools.clone();
+    let router = http::router(config, move || Ok(handler.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base = format!("http://{address}");
+    let server = tokio::spawn(http::serve_until_signal(
+        listener,
+        router,
+        Duration::from_secs(5),
+    ));
+    let client = client();
+
+    let health = client.get(format!("{base}/healthz")).send().await.unwrap();
+
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let pending = tokio::spawn(tool_call(&client, &base).send());
+    timeout(Duration::from_secs(5), tools.started.notified())
+        .await
+        .unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+
+    assert!(status.success());
+
+    timeout(Duration::from_secs(5), async {
+        while TcpStream::connect(address).await.is_ok() {
+            yield_now().await;
+        }
+    })
+    .await
+    .expect("SIGTERM stopped the listener while the tool was still running");
+    tools.finish.notify_one();
+    let result = pending.await.unwrap().unwrap();
+
+    assert_eq!(result.status(), StatusCode::OK);
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
