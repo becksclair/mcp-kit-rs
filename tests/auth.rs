@@ -90,12 +90,16 @@ struct Issuer {
 
 impl Issuer {
     async fn start(&self) -> String {
+        self.start_at("").await
+    }
+
+    async fn start_at(&self, path: &str) -> String {
         let app = Router::new()
-            .route("/.well-known/jwks.json", get(serve_jwks))
-            .route("/introspect", post(introspect))
+            .route(&format!("{path}/.well-known/jwks.json"), get(serve_jwks))
+            .route(&format!("{path}/introspect"), post(introspect))
             .with_state(self.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let base = format!("http://{}{path}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         base
@@ -356,6 +360,25 @@ async fn admits_eddsa_and_rs256_tokens_and_exposes_auth_context_to_tools() {
 }
 
 #[tokio::test]
+async fn jwt_preserves_path_issuer() {
+    let issuer = Issuer::default();
+    let key = current_key();
+    issuer.publish(&[&key]);
+    let tenant = issuer.start_at("/tenant").await;
+    let configured = format!("{tenant}/");
+    let verifier = JwtVerifier::new(JwtConfig::new(&configured, RESOURCE)).unwrap();
+
+    let accepted = verifier
+        .verify(&key.sign(&claims(&configured)))
+        .await
+        .unwrap();
+    let rejected = verifier.verify(&key.sign(&claims(&tenant))).await;
+
+    assert_eq!(accepted.subject, "owner");
+    assert!(matches!(rejected, Err(AuthError::InvalidToken(_))));
+}
+
+#[tokio::test]
 async fn rejects_missing_expired_foreign_and_forged_tokens_with_401() {
     let issuer = Issuer::default();
     let ed25519 = current_key();
@@ -491,6 +514,22 @@ async fn serves_rfc9728_metadata_on_both_paths_without_a_token() {
     let health = client.get(format!("{base}/healthz")).send().await.unwrap();
 
     assert_eq!(health.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn metadata_preserves_path_issuer() {
+    let issuer = "https://auth.example.com/tenant/";
+    let base = start_protected(issuer, StaticTokenVerifier::new()).await;
+    let metadata = client()
+        .get(format!("{base}/.well-known/oauth-protected-resource/mcp"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+
+    assert_eq!(metadata["authorization_servers"], json!([issuer]));
 }
 
 #[tokio::test]
@@ -743,6 +782,29 @@ async fn introspection_admits_active_tokens_for_this_resource() {
     let outage = whoami(&client, &base, Some("active")).await;
 
     assert_eq!(outage.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn introspection_preserves_path_issuer() {
+    let issuer = Issuer::default();
+    let tenant = issuer.start_at("/tenant").await;
+    let configured = format!("{tenant}/");
+    let active = with(claims(&configured), "active", json!(true));
+    issuer.introspection.lock().unwrap().extend([
+        ("exact".to_owned(), active.clone()),
+        (
+            "missing-slash".to_owned(),
+            with(active, "iss", json!(tenant)),
+        ),
+    ]);
+    let config = IntrospectionConfig::new(&configured, RESOURCE, "mcp-client", "s3cret");
+    let verifier = IntrospectionVerifier::new(config).unwrap();
+
+    let accepted = verifier.verify("exact").await.unwrap();
+    let rejected = verifier.verify("missing-slash").await;
+
+    assert_eq!(accepted.subject, "owner");
+    assert!(matches!(rejected, Err(AuthError::InvalidToken(_))));
 }
 
 #[tokio::test]

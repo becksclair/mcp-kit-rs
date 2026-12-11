@@ -5,7 +5,9 @@ use std::{fmt, time::Duration};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use super::{AuthContext, AuthError, TokenVerifier, invalid, trim_issuer, unix_now};
+use super::{
+    AuthContext, AuthError, TokenVerifier, invalid, issuer_endpoint, normalize_issuer, unix_now,
+};
 use crate::BoxFuture;
 
 /// Settings for [`IntrospectionVerifier`].
@@ -31,10 +33,10 @@ impl IntrospectionConfig {
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
     ) -> Self {
-        let issuer = trim_issuer(issuer.into());
+        let issuer = normalize_issuer(issuer.into());
 
         Self {
-            endpoint: format!("{issuer}/introspect"),
+            endpoint: issuer_endpoint(&issuer, "introspect"),
             issuer,
             audience: audience.into(),
             client_id: client_id.into(),

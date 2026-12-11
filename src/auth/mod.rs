@@ -5,6 +5,9 @@
 //! resource metadata, answers RFC 6750 bearer challenges, and attaches an
 //! [`AuthContext`] to each admitted request. It never issues tokens.
 //!
+//! A bare origin such as `https://auth.example.com/` uses sky-auth's
+//! slashless issuer spelling. An issuer with a path is kept exactly as configured.
+//!
 //! A [`ResourceServer`] maps verifier outcomes to HTTP statuses:
 //!
 //! - `401` for a missing token or [`AuthError::InvalidToken`]
@@ -149,7 +152,7 @@ impl ResourceServer {
     /// `https://auth.heliasar.com`, checked by `verifier`.
     pub fn new(issuer: impl Into<String>, verifier: impl TokenVerifier) -> Self {
         Self {
-            issuer: trim_issuer(issuer.into()),
+            issuer: normalize_issuer(issuer.into()),
             verifier: Arc::new(verifier),
             scopes_supported: Vec::new(),
             required_scopes: Vec::new(),
@@ -234,11 +237,20 @@ impl ResourceServer {
     }
 }
 
-fn trim_issuer(issuer: String) -> String {
-    match issuer.strip_suffix('/') {
-        Some(trimmed) => trimmed.to_owned(),
-        None => issuer,
+fn normalize_issuer(mut issuer: String) -> String {
+    if let Some(origin) = issuer.strip_suffix('/')
+        && let Some((_, authority)) = origin.split_once("://")
+        && !authority.contains(['/', '?', '#'])
+    {
+        issuer.pop();
     }
+
+    issuer
+}
+
+fn issuer_endpoint(issuer: &str, path: &str) -> String {
+    let base = issuer.strip_suffix('/').unwrap_or(issuer);
+    format!("{base}/{path}")
 }
 
 async fn metadata_response(metadata: Arc<Value>) -> Response {
