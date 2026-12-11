@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::{sync::Mutex, time::Instant};
 
-use super::{AuthContext, AuthError, TokenVerifier, invalid, trim_issuer};
+use super::{AuthContext, AuthError, TokenVerifier, invalid, issuer_endpoint, normalize_issuer};
 use crate::BoxFuture;
 
 /// Settings for [`JwtVerifier`].
@@ -35,13 +35,13 @@ impl JwtConfig {
     /// `audience`, the protected resource such as
     /// `https://tidal.example.com/mcp`.
     ///
-    /// The JWKS defaults to `<issuer>/.well-known/jwks.json`. A trailing slash
-    /// on `issuer` is dropped, matching sky-auth's `iss` claim.
+    /// The JWKS defaults to `<issuer>/.well-known/jwks.json`. Only a bare
+    /// origin drops its root slash to match sky-auth's `iss` claim.
     pub fn new(issuer: impl Into<String>, audience: impl Into<String>) -> Self {
-        let issuer = trim_issuer(issuer.into());
+        let issuer = normalize_issuer(issuer.into());
 
         Self {
-            jwks_uri: format!("{issuer}/.well-known/jwks.json"),
+            jwks_uri: issuer_endpoint(&issuer, ".well-known/jwks.json"),
             issuer,
             audience: audience.into(),
             leeway: Duration::from_secs(30),
