@@ -72,7 +72,7 @@ fn host_triple() -> &'static str {
     })
 }
 
-fn cargo_metadata(features: &[&str]) -> Value {
+fn cargo_metadata(feature_args: &[&str]) -> Value {
     let mut cmd = Command::new(cargo_bin());
     cmd.current_dir(env!("CARGO_MANIFEST_DIR")).args([
         "metadata",
@@ -85,11 +85,7 @@ fn cargo_metadata(features: &[&str]) -> Value {
         "--no-default-features",
     ]);
 
-    if !features.is_empty() {
-        cmd.arg("--features").arg(features.join(","));
-    }
-
-    let output = cmd.output().expect("run cargo metadata");
+    let output = cmd.args(feature_args).output().expect("run cargo metadata");
 
     assert!(
         output.status.success(),
@@ -98,6 +94,15 @@ fn cargo_metadata(features: &[&str]) -> Value {
     );
 
     serde_json::from_slice(&output.stdout).expect("parse cargo metadata JSON")
+}
+
+fn root_package(metadata: &Value) -> &Value {
+    metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == metadata["resolve"]["root"])
+        .expect("mcp-kit package")
 }
 
 fn parse_exact_semver_pin(req: &str) -> Option<&str> {
@@ -199,6 +204,13 @@ fn validate_rmcp_lockstep(metadata: &Value) -> Result<String, Vec<String>> {
 
     let rmcp_version = check_optional_normal_pin(deps, "rmcp", &mut errors);
     let macros_version = check_optional_normal_pin(deps, "rmcp-macros", &mut errors);
+
+    if !deps
+        .iter()
+        .any(|d| d["name"] == "rmcp" && d["kind"] == "dev")
+    {
+        errors.push("[dev-dependencies].rmcp must be pinned".into());
+    }
 
     if let (Some(rmcp), Some(macros)) = (rmcp_version.as_deref(), macros_version.as_deref())
         && rmcp != macros
@@ -358,7 +370,7 @@ fn resolve_downstream_lockfile(label: &str, mcp_kit_spec: &str, rmcp_spec: Optio
 
 #[test]
 fn manifest_and_lockfile_pin_rmcp_and_rmcp_macros_in_lockstep() {
-    let pinned = validate_rmcp_lockstep(&cargo_metadata(&["http"]))
+    let pinned = validate_rmcp_lockstep(&cargo_metadata(&["--features", "http"]))
         .unwrap_or_else(|errors| panic!("rmcp lockstep violated:\n- {}", errors.join("\n- ")));
 
     let lockfile = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock"))
@@ -369,15 +381,48 @@ fn manifest_and_lockfile_pin_rmcp_and_rmcp_macros_in_lockstep() {
 }
 
 #[test]
+fn feature_dependent_targets_declare_their_requirements() {
+    let metadata = cargo_metadata(&[]);
+    let package = root_package(&metadata);
+
+    for target in package["targets"].as_array().unwrap() {
+        let kind = &target["kind"][0];
+        if kind != "example" && kind != "test" {
+            continue;
+        }
+        if kind == "test" && target["name"] == env!("CARGO_CRATE_NAME") {
+            continue;
+        }
+
+        assert!(
+            target["required-features"]
+                .as_array()
+                .is_some_and(|features| !features.is_empty()),
+            "{} needs required-features in Cargo.toml",
+            target["src_path"]
+        );
+    }
+}
+
+// Offline metadata can only rely on packages fetched for this build.
+#[cfg(all(feature = "events", feature = "widget"))]
+#[test]
+fn all_features_build_without_openssl() {
+    let metadata = cargo_metadata(&["--all-features"]);
+
+    assert!(
+        !metadata["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "openssl-sys")
+    );
+}
+
+#[test]
 fn no_default_features_keeps_crate_dependency_free() {
     let metadata = cargo_metadata(&[]);
-    let pkg_id = metadata["packages"]
-        .as_array()
-        .expect("packages array")
-        .iter()
-        .find(|p| p["name"].as_str() == Some(CRATE_NAME))
-        .and_then(|p| p["id"].as_str())
-        .expect("mcp-kit package id");
+    let pkg_id = root_package(&metadata)["id"].as_str().unwrap();
     let normal_deps = resolved_normal_deps(&metadata, pkg_id).expect("mcp-kit resolve node");
 
     assert!(

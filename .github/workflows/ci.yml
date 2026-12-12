@@ -26,6 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Lint workflows
+        uses: docker://rhysd/actionlint:1.7.12
+
       - name: Install pinned Rust toolchain
         run: |
           rustup show

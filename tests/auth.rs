@@ -517,6 +517,22 @@ async fn serves_rfc9728_metadata_on_both_paths_without_a_token() {
 }
 
 #[tokio::test]
+async fn protected_router_does_not_expose_an_authorization_server() {
+    let base = start_protected("https://auth.example.com", StaticTokenVerifier::new()).await;
+    let client = client();
+
+    let discovery = client
+        .get(format!("{base}/.well-known/oauth-authorization-server"))
+        .send()
+        .await
+        .unwrap();
+    let token = client.post(format!("{base}/token")).send().await.unwrap();
+
+    assert_eq!(discovery.status(), StatusCode::NOT_FOUND);
+    assert_eq!(token.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn metadata_preserves_path_issuer() {
     let issuer = "https://auth.example.com/tenant/";
     let base = start_protected(issuer, StaticTokenVerifier::new()).await;

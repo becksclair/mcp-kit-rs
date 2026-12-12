@@ -86,7 +86,7 @@ fn client() -> Client {
         .unwrap()
 }
 
-fn tool_call(client: &Client, base: &str) -> reqwest::RequestBuilder {
+fn mcp_request(client: &Client, base: &str) -> reqwest::RequestBuilder {
     client
         .post(format!("{base}/mcp"))
         .header(header::ACCEPT, "application/json, text/event-stream")
@@ -94,12 +94,15 @@ fn tool_call(client: &Client, base: &str) -> reqwest::RequestBuilder {
             "mcp-protocol-version",
             ProtocolVersion::LATEST_WITH_INITIALIZE.as_str(),
         )
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "ping", "arguments": {}}
-        }))
+}
+
+fn tool_call(client: &Client, base: &str) -> reqwest::RequestBuilder {
+    mcp_request(client, base).json(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "ping", "arguments": {}}
+    }))
 }
 
 #[tokio::test]
@@ -153,6 +156,28 @@ async fn serves_health_and_stateless_mcp_over_tcp() {
     assert_eq!(initialized["result"]["protocolVersion"], protocol);
     assert!(initialized["result"]["capabilities"]["tools"].is_object());
 
+    let ready = mcp_request(&client, &server.base)
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(ready.status(), StatusCode::ACCEPTED);
+    assert!(ready.bytes().await.unwrap().is_empty());
+
+    let listed: Value = mcp_request(&client, &server.base)
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let advertised = listed["result"]["tools"].as_array().unwrap();
+
+    assert_eq!(advertised.len(), 1);
+    assert_eq!(advertised[0]["name"], "ping");
+
     for method in [Method::GET, Method::DELETE] {
         let response = client
             .request(method.clone(), &mcp_url)
@@ -199,6 +224,37 @@ async fn serves_health_and_stateless_mcp_over_tcp() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn merged_routes_share_host_checks_and_response_headers() {
+    let routes = Router::new().route("/custom", get(|| async { "custom" }));
+    let config = HttpConfig::new("test-mcp", "1.2.3").unwrap().merge(routes);
+    let server = start(http::router(config, || Ok(TestTools::default()))).await;
+    let client = client();
+    let url = format!("{}/custom", server.base);
+
+    let response = client.get(&url).send().await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(response.text().await.unwrap(), "custom");
+
+    let denied = client
+        .get(&url)
+        .header(header::HOST, "other.example")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    server.shutdown.cancel();
+    server.task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
