@@ -9,6 +9,30 @@ from semantic_spacing import Analyzer, apply_insertions
 
 
 class SemanticSpacingTests(unittest.TestCase):
+    def test_keeps_consecutive_guards_together_and_separates_following_steps(self) -> None:
+        fixture = """fn build(a: bool, b: bool) {
+    if a {
+        return;
+    }
+    if b {
+        return;
+    }
+    prepare();
+    for item in items {
+        process(item);
+    }
+    finish();
+}
+"""
+        path = Path("fixture.rs")
+        violations = Analyzer(path, fixture).run()
+
+        self.assertEqual(
+            [(v.insert_before_line, v.rule) for v in violations],
+            [(8, "guard-to-continuation"), (12, "multiline-control-flow")],
+        )
+        self.assertEqual(Analyzer(path, apply_insertions(fixture, violations)).run(), [])
+
     def test_preserves_unicode_line_separator_literals_and_is_idempotent(self) -> None:
         fixture = (
             "#[test]\n"
