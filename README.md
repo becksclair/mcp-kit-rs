@@ -54,6 +54,58 @@ The chain moves on only when a verifier answers `InvalidToken`, so an issuer
 outage is never retried against static keys. Use `IntrospectionVerifier`
 instead of `JwtVerifier` when revocation must take effect immediately.
 
+## Embed a widget in a connector
+
+Enable the `widget` feature on `mcp-kit`. Build the
+[`@heliasar/mcp-ui-kit` button demo](https://github.com/becksclair/mcp-ui-kit/tree/6bf7a5158dfc7c82de482947ce9038ba9b7b40e6/tests)
+in its own checkout with Bun 1.4.5 and Node 24 or 26. From that checkout, run
+these commands before compiling your connector in the same shell.
+
+```sh
+git switch --detach 6bf7a5158dfc7c82de482947ce9038ba9b7b40e6
+bun install --frozen-lockfile --ignore-scripts
+bun run build
+export WIDGET_DIST="$PWD/tests/dist-ui"
+export WIDGET_JS="$(cd "$WIDGET_DIST" && echo assets/index-*.js)"
+export WIDGET_CSS="$(cd "$WIDGET_DIST" && echo assets/index-*.css)"
+```
+
+The demo has one script and one stylesheet. Repeat the exports after each
+build to pick up their new hashes. A host renders `ui://` HTML on its own
+origin, so point both `/assets/` URLs at the connector's public origin and
+use that same origin for the MCP Apps and ChatGPT CSP.
+
+```rust,ignore
+use std::collections::HashMap;
+
+use mcp_kit::{
+    http::HttpConfig,
+    widget::{WidgetAssets, WidgetCsp, WidgetError, ui_resource},
+};
+use rmcp::model::ResourceContents;
+
+fn button(config: HttpConfig, origin: &str) -> Result<(HttpConfig, ResourceContents), WidgetError> {
+    let js: &[u8] = include_bytes!(concat!(env!("WIDGET_DIST"), "/", env!("WIDGET_JS")));
+    let css: &[u8] = include_bytes!(concat!(env!("WIDGET_DIST"), "/", env!("WIDGET_CSS")));
+    let entries = [(env!("WIDGET_JS"), js), (env!("WIDGET_CSS"), css)];
+    let assets = WidgetAssets::new(HashMap::from(entries), entries.map(|(path, _)| path));
+
+    let html = include_str!(concat!(env!("WIDGET_DIST"), "/index.html"))
+        .replace("\"/assets/", &format!("\"{origin}/ui/assets/"));
+    let resource = ui_resource("ui://widget/button.html", html, &WidgetCsp::new(origin)?)?;
+
+    Ok((config.merge(assets.router("/ui")), resource))
+}
+```
+
+Call `button(config, "http://127.0.0.1:3000")?` at startup for a local
+server. Use a trusted public origin without a trailing slash in production.
+Pass the returned config to `http::router` and keep the resource on your
+rmcp handler. Enable resources with `enable_resources()` and return
+`Ok(ReadResourceResult::new(vec![self.resource.clone()]).into())` from
+`read_resource` for `ui://widget/button.html`. The binary needs neither the
+build directory nor Node at runtime.
+
 ## Setup
 
 Install [rustup](https://rustup.rs/), Python 3.10 or newer,
