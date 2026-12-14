@@ -145,12 +145,23 @@ checks, and fetches keys without proxies or redirects. It returns an error
 for a non-loopback listener, an origin other than `http://{bound}`, or a
 missing or non-loopback JWKS URL. It also returns an error whenever `mcp-kit`
 is built without debug assertions, even when the variable is set. No other
-constructor reads the variable. If a `[profile.dev.package."*"]` override
-turns debug assertions off for dependencies, add
-`[profile.dev.package.mcp-kit] debug-assertions = true` to your workspace
-`Cargo.toml`. `widget_file!` follows your crate's build instead. It only
-chooses where widget bytes come from, while `for_dev` is a security boundary
-that fails closed, so keep it gated on `mcp-kit`'s own build.
+constructor reads the variable.
+
+If `for_dev` fails in a debug build with `the development profile requires
+mcp-kit built with debug assertions`, a Cargo profile override (such as
+`[profile.dev.package."*"]` with `debug-assertions = false` in
+`~/.cargo/config.toml` or your workspace) has stripped debug assertions from
+dependencies. Add this to the root `Cargo.toml` (the workspace root, or your
+crate's if it isn't in a workspace) so `mcp-kit` keeps debug assertions in dev
+builds while release builds still fail closed:
+
+```toml
+[profile.dev.package.mcp-kit]
+debug-assertions = true
+```
+
+`widget_file!` expands in your crate and follows your crate's build instead;
+`for_dev` is a security boundary and stays gated on `mcp-kit`'s own build.
 
 ## Setup
 
