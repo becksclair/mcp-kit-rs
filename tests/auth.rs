@@ -877,6 +877,24 @@ async fn start_proxy() -> (String, Arc<AtomicUsize>) {
     (url, hits)
 }
 
+#[test]
+fn dev_disabled_error_names_the_cargo_profile_override() {
+    let message = DevProfileError::Disabled.to_string();
+
+    assert!(
+        message.contains("the development profile requires mcp-kit built with debug assertions"),
+        "{message}"
+    );
+    assert!(
+        message.contains("release builds never enable it"),
+        "{message}"
+    );
+    assert!(
+        message.contains("[profile.dev.package.mcp-kit] debug-assertions = true"),
+        "{message}"
+    );
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn dev_requires_the_bound_loopback_origin() {
