@@ -34,7 +34,7 @@ auth = [
     "dep:subtle",
     "dep:zeroize",
 ]
-widget = ["http"]
+widget = ["http", "tokio/fs"]
 events = [
     "auth",
     "dep:base64",

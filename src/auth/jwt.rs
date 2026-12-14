@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    net::SocketAddr,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
@@ -89,6 +90,48 @@ impl JwtConfig {
     }
 }
 
+/// Why the explicit loopback development profile could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum DevProfileError {
+    /// `mcp-kit` was built without debug assertions, as in every release
+    /// build. A `[profile.dev.package."*"]` override can also strip them from
+    /// a debug build; restore them with
+    /// `[profile.dev.package.mcp-kit] debug-assertions = true`.
+    #[error(
+        "the development profile requires mcp-kit built with debug assertions: release builds never enable it; in a debug build, set [profile.dev.package.mcp-kit] debug-assertions = true"
+    )]
+    Disabled,
+    #[error("development requires a bound loopback address and its exact HTTP origin")]
+    InvalidOrigin,
+    #[error("development requires MCP_DEV_JWKS_URL")]
+    MissingJwks,
+    #[error("MCP_DEV_JWKS_URL must be an HTTP loopback URL with an explicit port")]
+    InvalidJwks,
+    #[error("could not build the development JWKS client")]
+    Client(#[from] reqwest::Error),
+}
+
+fn bound_loopback(addr: SocketAddr) -> bool {
+    addr.ip().is_loopback() && addr.port() != 0
+}
+
+fn loopback_jwks(uri: &str) -> bool {
+    let Some((authority, path)) = uri.strip_prefix("http://").and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    let Ok(addr) = authority.parse::<SocketAddr>() else {
+        return false;
+    };
+
+    bound_loopback(addr)
+        && authority == addr.to_string()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+        && !path.split('/').any(|part| matches!(part, "." | ".."))
+}
+
 /// Verifies `EdDSA` (Ed25519) and `RS256` JWT access tokens against the
 /// issuer's JWKS.
 ///
@@ -114,9 +157,50 @@ impl JwtVerifier {
     ///
     /// Returns an error if the HTTP client cannot be built.
     pub fn new(config: JwtConfig) -> Result<Self, reqwest::Error> {
+        Self::build(config, reqwest::Client::builder())
+    }
+
+    /// Explicitly trusts a local development host's keys for `<origin>/mcp`.
+    /// Pass the listener's actual `local_addr()` after binding, and the same
+    /// public origin used for HTTP. Issuer, audience, expiry and signature
+    /// checks are unchanged; scopes stay with [`super::ResourceServer`].
+    /// Only this constructor reads `MCP_DEV_JWKS_URL`.
+    ///
+    /// Unlike `widget_file!`, this is gated on `mcp-kit`'s own debug
+    /// assertions, not the caller's. It is a security boundary, and no
+    /// unchecked entry point exists in a release build of the kit.
+    ///
+    /// # Errors
+    ///
+    /// Requires debug assertions, a loopback listener, its exact `http://IP:port`
+    /// origin and a URL such as `http://127.0.0.1:8000/keys`. Both ports must
+    /// be nonzero. Returns an error if the JWKS client cannot be built.
+    pub fn for_dev(
+        issuer: impl Into<String>,
+        bound: SocketAddr,
+        origin: &str,
+    ) -> Result<Self, DevProfileError> {
+        if !cfg!(debug_assertions) {
+            return Err(DevProfileError::Disabled);
+        }
+        if !bound_loopback(bound) || origin != format!("http://{bound}") {
+            return Err(DevProfileError::InvalidOrigin);
+        }
+
+        let jwks = std::env::var("MCP_DEV_JWKS_URL").map_err(|_| DevProfileError::MissingJwks)?;
+        if !loopback_jwks(&jwks) {
+            return Err(DevProfileError::InvalidJwks);
+        }
+
+        let config = JwtConfig::new(issuer, format!("{origin}/mcp")).with_jwks_uri(jwks);
         let client = reqwest::Client::builder()
-            .timeout(config.fetch_timeout)
-            .build()?;
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        Ok(Self::build(config, client)?)
+    }
+
+    fn build(config: JwtConfig, client: reqwest::ClientBuilder) -> Result<Self, reqwest::Error> {
+        let client = client.timeout(config.fetch_timeout).build()?;
 
         Ok(Self {
             issuer: config.issuer,
@@ -141,6 +225,38 @@ impl JwtVerifier {
         validation.leeway = self.leeway.as_secs();
         validation.validate_nbf = true;
         validation
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dev_jwks_requires_a_numeric_loopback_url() {
+    for uri in [
+        "http://127.0.0.1:8000/keys",
+        "http://[::1]:8000/.well-known/jwks.json",
+    ] {
+        assert!(loopback_jwks(uri), "{uri}");
+    }
+
+    for uri in [
+        "",
+        "file:///keys",
+        "http://localhost:8000/keys",
+        "http://127.1:8000/keys",
+        "http://0.0.0.0:8000/keys",
+        "http://[::]:8000/keys",
+        "http://127.0.0.1/keys",
+        "http://127.0.0.1:0/keys",
+        "http://127.0.0.1:65536/keys",
+        "http://127.0.0.1:8000@other.example/keys",
+        "http://user@127.0.0.1:8000/keys",
+        "http://127.0.0.1:8000/keys?query",
+        "http://127.0.0.1:8000/keys#fragment",
+        "http://127.0.0.1:8000/ke ys",
+        "http://127.0.0.1:8000/../keys",
+        "http://127.0.0.1:8000/%zz",
+    ] {
+        assert!(!loopback_jwks(uri), "{uri}");
     }
 }
 
