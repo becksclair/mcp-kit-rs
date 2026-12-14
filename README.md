@@ -106,6 +106,52 @@ rmcp handler. Enable resources with `enable_resources()` and return
 `read_resource` for `ui://widget/button.html`. The binary needs neither the
 build directory nor Node at runtime.
 
+## Develop a connector locally
+
+To inline a widget, name each fixed file relative to your crate's
+`Cargo.toml` with `widget_file!` and read every file on each `resources/read`.
+Debug builds read the current file from disk, so edits show up without a
+rebuild, wherever the binary runs from. Release builds embed the files and
+never read the disk. The caller still escapes the JS and owns the HTML and
+the CSP.
+
+```rust,ignore
+use mcp_kit::widget_file;
+
+async fn widget_html() -> std::io::Result<String> {
+    let css = widget_file!("dist/app.css").read().await?;
+    let js = widget_file!("dist/app.js").read().await?.replace("</script", "<\\/script");
+
+    Ok(format!("<style>{css}</style><script>{js}</script>"))
+}
+```
+
+For local auth, bind a loopback listener first, then build the verifier
+from the address it actually bound, so port 0 works:
+
+```rust,ignore
+let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+let bound = listener.local_addr()?;
+let origin = format!("http://{bound}");
+let verifier = JwtVerifier::for_dev("https://issuer.example.com", bound, &origin)?;
+let config = HttpConfig::new("demo", "1")?
+    .with_public_base_url(&origin)?
+    .with_auth(ResourceServer::new("https://issuer.example.com", verifier))?;
+```
+
+`for_dev` reads `MCP_DEV_JWKS_URL`, such as `http://127.0.0.1:8000/keys`, and
+expects tokens for `{origin}/mcp`. It keeps the issuer, expiry and scope
+checks, and fetches keys without proxies or redirects. It returns an error
+for a non-loopback listener, an origin other than `http://{bound}`, or a
+missing or non-loopback JWKS URL. It also returns an error whenever `mcp-kit`
+is built without debug assertions, even when the variable is set. No other
+constructor reads the variable. If a `[profile.dev.package."*"]` override
+turns debug assertions off for dependencies, add
+`[profile.dev.package.mcp-kit] debug-assertions = true` to your workspace
+`Cargo.toml`. `widget_file!` follows your crate's build instead. It only
+chooses where widget bytes come from, while `for_dev` is a security boundary
+that fails closed, so keep it gated on `mcp-kit`'s own build.
+
 ## Setup
 
 Install [rustup](https://rustup.rs/), Python 3.10 or newer,

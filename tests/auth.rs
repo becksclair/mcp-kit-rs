@@ -26,8 +26,9 @@ use jsonwebtoken::{
 use mcp_kit::{
     BoxFuture,
     auth::{
-        AuthContext, AuthError, CompositeVerifier, IntrospectionConfig, IntrospectionVerifier,
-        JwtConfig, JwtVerifier, ResourceServer, StaticTokenVerifier, TokenVerifier,
+        AuthContext, AuthError, CompositeVerifier, DevProfileError, IntrospectionConfig,
+        IntrospectionVerifier, JwtConfig, JwtVerifier, ResourceServer, StaticTokenVerifier,
+        TokenVerifier,
     },
     http::{self, HttpConfig},
 };
@@ -834,4 +835,230 @@ async fn introspection_with_rejected_client_credentials_is_unavailable() {
     let answer = whoami(&client(), &base, Some("active")).await;
 
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+const PROXY_VARS: [&str; 6] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// Answers every request with a redirect to `target` and counts them.
+async fn start_redirect(target: &str) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (target, counter) = (target.to_owned(), hits.clone());
+    let app = Router::new().fallback(move || async move {
+        counter.fetch_add(1, Ordering::SeqCst);
+        (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, target)])
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/keys", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    (url, hits)
+}
+
+/// A proxy that counts connections and drops each one.
+async fn start_proxy() -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    (url, hits)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dev_requires_the_bound_loopback_origin() {
+    let issuer = "https://issuer.example.com";
+    for (addr, origin) in [
+        ("0.0.0.0:8000", "http://0.0.0.0:8000"),
+        ("192.0.2.1:8000", "http://192.0.2.1:8000"),
+        ("127.0.0.1:0", "http://127.0.0.1:0"),
+        ("127.0.0.1:8000", "http://example.com:8000"),
+        ("127.0.0.1:8000", "http://127.0.0.1:8001"),
+        ("127.0.0.1:8000", "http://127.0.0.1:8000/"),
+        ("127.0.0.1:8000", "http://127.0.0.1:8000#fragment"),
+        ("[::1]:8000", "http://localhost:8000"),
+    ] {
+        assert!(
+            matches!(
+                JwtVerifier::for_dev(issuer, addr.parse().unwrap(), origin),
+                Err(DevProfileError::InvalidOrigin)
+            ),
+            "{addr} {origin}"
+        );
+    }
+}
+
+struct OwnerOnly(JwtVerifier);
+
+impl TokenVerifier for OwnerOnly {
+    fn verify<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<AuthContext, AuthError>> {
+        Box::pin(async move {
+            let context = self.0.verify(token).await?;
+            if context.subject != "owner" {
+                return Err(AuthError::InvalidToken("wrong owner".into()));
+            }
+
+            Ok(context)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_profile() {
+    // Run each environment in a fresh process. Other tests may be verifying
+    // production tokens concurrently.
+    let Ok(case) = std::env::var("MCP_KIT_TEST_CASE") else {
+        let issuer = Issuer::default();
+        issuer.publish(&[&current_key()]);
+        let url = issuer.start().await;
+        let jwks = format!("{url}/.well-known/jwks.json");
+        let (redirect, redirected) = start_redirect(&jwks).await;
+        let (proxy, proxied) = start_proxy().await;
+        for (case, jwks, proxy) in [
+            ("missing", None, None),
+            ("invalid", Some("http://example.com:8080/keys".into()), None),
+            ("valid", Some(jwks.clone()), None),
+            ("redirect", Some(redirect), None),
+            ("proxy", Some(jwks), Some(proxy.as_str())),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "dev_profile"])
+                .env("MCP_KIT_TEST_CASE", case)
+                .env_remove("MCP_DEV_JWKS_URL");
+            for var in PROXY_VARS {
+                command.env_remove(var);
+            }
+
+            if let Some(jwks) = jwks {
+                command.env("MCP_DEV_JWKS_URL", jwks);
+            }
+
+            if let Some(proxy) = proxy {
+                for var in &PROXY_VARS[..4] {
+                    command.env(var, proxy);
+                }
+            }
+
+            assert!(command.status().unwrap().success(), "{case}");
+        }
+
+        let debug = cfg!(debug_assertions);
+
+        assert_eq!(issuer.hits(), if debug { 2 } else { 0 });
+        assert_eq!(redirected.load(Ordering::SeqCst), usize::from(debug));
+        assert_eq!(proxied.load(Ordering::SeqCst) > 0, debug);
+        return;
+    };
+
+    let production = Issuer::default();
+    production.publish(&[&next_key()]);
+    let issuer_url = production.start().await;
+    let issuer = issuer_url.as_str();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let origin = format!("http://{bound}");
+    let result = JwtVerifier::for_dev(issuer, bound, &origin);
+
+    if !cfg!(debug_assertions) {
+        assert!(matches!(result, Err(DevProfileError::Disabled)));
+        return;
+    }
+    if case == "missing" {
+        assert!(matches!(result, Err(DevProfileError::MissingJwks)));
+        return;
+    }
+    if case == "invalid" {
+        assert!(matches!(result, Err(DevProfileError::InvalidJwks)));
+        return;
+    }
+
+    let valid = with(claims(issuer), "aud", json!(format!("{origin}/mcp")));
+    if case == "redirect" {
+        assert!(
+            result
+                .unwrap()
+                .verify(&current_key().sign(&valid))
+                .await
+                .is_err()
+        );
+        return;
+    }
+    if case == "proxy" {
+        // The proxy drops every connection: the normal verifier honors it and
+        // fails, and the dev verifier reaches the loopback JWKS directly.
+        let normal = JwtVerifier::new(JwtConfig::new(issuer, format!("{origin}/mcp"))).unwrap();
+
+        assert!(normal.verify(&next_key().sign(&valid)).await.is_err());
+        assert_eq!(production.hits(), 0);
+
+        result
+            .unwrap()
+            .verify(&current_key().sign(&valid))
+            .await
+            .unwrap();
+        return;
+    }
+
+    let auth =
+        ResourceServer::new(issuer, OwnerOnly(result.unwrap())).with_required_scopes(["mcp:read"]);
+    let config = HttpConfig::new("dev", "1")
+        .unwrap()
+        .with_public_base_url(&origin)
+        .unwrap()
+        .with_auth(auth)
+        .unwrap();
+    tokio::spawn(http::serve(
+        listener,
+        http::router(config, || Ok(Whoami)),
+        CancellationToken::new(),
+        http::DEFAULT_DRAIN_TIMEOUT,
+    ));
+
+    let client = client();
+    let signer = current_key();
+    let normal = JwtVerifier::new(JwtConfig::new(issuer, format!("{origin}/mcp"))).unwrap();
+    normal.verify(&next_key().sign(&valid)).await.unwrap();
+    let response = whoami(&client, &origin, Some(&signer.sign(&valid))).await;
+
+    assert_eq!(production.hits(), 1);
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.caller()["subject"], "owner");
+    assert_eq!(
+        response.caller()["scopes"],
+        json!(["mcp:read", "mcp:write"])
+    );
+
+    for (field, value, status) in [
+        (
+            "iss",
+            json!("https://other.example.com"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("aud", json!(RESOURCE), StatusCode::UNAUTHORIZED),
+        ("sub", json!("other"), StatusCode::UNAUTHORIZED),
+        ("exp", json!(now() - 120), StatusCode::UNAUTHORIZED),
+        ("scope", json!("mcp:write"), StatusCode::FORBIDDEN),
+    ] {
+        let token = signer.sign(&with(valid.clone(), field, value));
+
+        assert_eq!(
+            whoami(&client, &origin, Some(&token)).await.status,
+            status,
+            "{field}"
+        );
+    }
 }

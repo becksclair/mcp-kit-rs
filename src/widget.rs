@@ -166,6 +166,71 @@ pub fn ui_resource(
     })
 }
 
+/// A fixed UTF-8 input to an inline widget, such as its bundled CSS, JS or a
+/// license file. Construct with [`crate::widget_file!`].
+#[derive(Clone, Copy, Debug)]
+pub struct WidgetFile(FileSource);
+
+#[derive(Clone, Copy, Debug)]
+enum FileSource {
+    Disk(&'static str),
+    Embedded(&'static str),
+}
+
+impl WidgetFile {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn on_disk(path: &'static str) -> Self {
+        Self(FileSource::Disk(path))
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn embedded(text: &'static str) -> Self {
+        Self(FileSource::Embedded(text))
+    }
+
+    /// Reads the file fresh in debug builds and borrows the embedded text in
+    /// release builds. Call on every `resources/read`.
+    ///
+    /// # Errors
+    ///
+    /// In debug builds, returns I/O and UTF-8 errors without falling back to a
+    /// stale copy.
+    pub async fn read(self) -> std::io::Result<Cow<'static, str>> {
+        match self.0 {
+            FileSource::Disk(path) => tokio::fs::read_to_string(path).await.map(Cow::Owned),
+            FileSource::Embedded(text) => Ok(Cow::Borrowed(text)),
+        }
+    }
+}
+
+/// Names a [`widget::WidgetFile`](crate::widget::WidgetFile) by a literal path
+/// relative to the calling crate's `Cargo.toml`, independent of the working
+/// directory.
+///
+/// The calling crate's build decides the mode, even when a profile override
+/// changes how `mcp-kit` itself is built. With debug assertions, every read
+/// loads the file from disk. The file is not a compile input there, so
+/// editing it does not trigger a rebuild, and it may be absent at compile
+/// time. Without them, the file is embedded with `include_str!` and the binary
+/// never reads the disk.
+#[macro_export]
+macro_rules! widget_file {
+    ($path:literal) => {{
+        #[cfg(debug_assertions)]
+        let file =
+            $crate::widget::WidgetFile::on_disk(concat!(env!("CARGO_MANIFEST_DIR"), "/", $path));
+        #[cfg(not(debug_assertions))]
+        let file = $crate::widget::WidgetFile::embedded(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            $path
+        )));
+        file
+    }};
+}
+
 /// Bytes for a widget asset path relative to the mount, such as
 /// `assets/index-Ab12Cd34.js`.
 ///

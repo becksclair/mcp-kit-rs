@@ -231,3 +231,16 @@ async fn serves_widget_assets_with_cache_and_cross_origin_headers() {
     assert_eq!(embedded.status(), StatusCode::OK);
     assert_eq!(embedded.text().await.unwrap(), "body{}");
 }
+
+#[tokio::test]
+async fn widget_file_resolves_from_the_callers_manifest() {
+    let (text, again) = tokio::try_join!(
+        mcp_kit::widget_file!("tests/widget.rs").read(),
+        mcp_kit::widget_file!("tests/widget.rs").read(),
+    )
+    .unwrap();
+
+    assert_eq!(text, include_str!("widget.rs"));
+    assert_eq!(text, again);
+    assert_eq!(matches!(text, Cow::Borrowed(_)), !cfg!(debug_assertions));
+}

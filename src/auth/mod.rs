@@ -32,7 +32,7 @@ use axum::{
 use serde_json::{Value, json};
 
 pub use introspection::{IntrospectionConfig, IntrospectionVerifier};
-pub use jwt::{JwtConfig, JwtVerifier};
+pub use jwt::{DevProfileError, JwtConfig, JwtVerifier};
 pub use static_token::StaticTokenVerifier;
 
 use crate::BoxFuture;
