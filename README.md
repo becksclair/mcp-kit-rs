@@ -8,8 +8,8 @@ verifies its tokens.
 
 | Feature | Default | Module | Provides |
 | --- | --- | --- | --- |
-| `http` | yes | `mcp_kit::http` | `POST /mcp` or a caller-supplied `/mcp` route, `GET /healthz`, `Host` allowlist, concurrency cap, body-inclusive timeout, security headers, request logs, `TCP_NODELAY`, bounded shutdown drain |
-| `auth` | yes | `mcp_kit::auth` | RFC 9728 metadata, RFC 6750 challenges, JWKS JWT (`EdDSA`, `RS256`), RFC 7662 introspection, static tokens, `CompositeVerifier` |
+| `http` | yes | `mcp_kit::http` | `POST /mcp` or a caller-supplied `/mcp` route, `GET /healthz`, `Host` allowlist, opt-in same-origin check, client label, concurrency cap, body-inclusive timeout, security headers, request logs, `TCP_NODELAY`, bounded shutdown drain |
+| `auth` | yes | `mcp_kit::auth` | RFC 9728 metadata, RFC 6750 challenges, JWKS JWT (`EdDSA`, `RS256`), RFC 7662 introspection, static tokens, `CompositeVerifier`, expected subject |
 | `widget` | no | `mcp_kit::widget` | `ui://` resource metadata, dual MCP Apps and ChatGPT CSP, hashed asset serving with stale-entry remapping |
 | `events` | no (implies `auth`) | `mcp_kit::events` | `io.modelcontextprotocol/events` (`2026-07-28`) webhook subscriptions, Standard Webhooks signing, SSRF-hardened verification echo |
 
@@ -53,6 +53,32 @@ Wrap verifiers in `CompositeVerifier` to accept script keys alongside JWTs.
 The chain moves on only when a verifier answers `InvalidToken`, so an issuer
 outage is never retried against static keys. Use `IntrospectionVerifier`
 instead of `JwtVerifier` when revocation must take effect immediately.
+
+### Admit one owner from one origin
+
+A personal connector can accept a single account and refuse browser requests
+from other sites.
+
+```rust,ignore
+let auth = ResourceServer::new(ISSUER, verifier)
+    .with_subject("owner")
+    .with_required_scopes(["tidal"]);
+let config = HttpConfig::new("tidal", env!("CARGO_PKG_VERSION"))?
+    .with_public_base_url(public)?
+    .with_same_origin()?
+    .with_auth(auth)?;
+```
+
+- `with_subject` compares the verified `AuthContext.subject` after any verifier,
+  static tokens and `CompositeVerifier` included. A mismatch receives the same
+  `401` as an invalid token, and the subject is never logged or returned.
+- `with_same_origin` answers `403` when any `Origin` header differs from the
+  public base URL. It covers every route, including `/healthz` and the metadata
+  routes. Requests without an `Origin` header pass.
+
+`http::client_label(request.headers())` returns `"openai"`, `"grok"` or
+`"other"` from the `User-Agent`, for a connector's own log line. It is not
+proof of identity.
 
 ### Check a grant before background delivery
 
@@ -229,9 +255,38 @@ debug-assertions = true
 `widget_file!` expands in your crate and follows your crate's build instead;
 `for_dev` is a security boundary and stays gated on `mcp-kit`'s own build.
 
+## Check semantic spacing in another repository
+
+[`tools/semantic-spacing`](tools/semantic-spacing) packages the checker that
+inserts blank lines between responsibilities in Rust code. Other repositories
+run it from a pinned commit instead of keeping a copy. Install
+[uv](https://docs.astral.sh/uv/getting-started/installation/), replace `SHA`
+with a full commit hash from this repository, and add this line to the
+`justfile`:
+
+```just
+spacing := 'uvx --from "git+https://github.com/becksclair/mcp-kit-rs@SHA#subdirectory=tools/semantic-spacing" semantic-spacing'
+```
+
+Recipes then run `{{spacing}} --write src tests` to fix files and
+`{{spacing}} --check src tests` to fail on missing gaps. `--check` prints each
+gap to stderr and exits with `1`.
+
+In CI, install uv with the action that already installs `just`:
+
+```yaml
+- uses: taiki-e/install-action@v2
+  with:
+    tool: just,nextest,uv
+```
+
+The first run downloads the commit and needs network access. Later runs use
+uv's cache.
+
 ## Setup
 
-Install [rustup](https://rustup.rs/), Python 3.10 or newer,
+Install [rustup](https://rustup.rs/),
+[uv](https://docs.astral.sh/uv/getting-started/installation/),
 [just](https://github.com/casey/just), and
 [cargo-nextest](https://nexte.st/docs/installation/). The repository pins Rust
 1.99.1 with rustfmt and Clippy.

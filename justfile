@@ -1,7 +1,10 @@
+# The packaged spacing tool, built from this checkout.
+spacing := "./tools/semantic-spacing"
+
 # Format Rust and apply semantic spacing.
 fmt:
     cargo fmt --all
-    python3 -B scripts/semantic_spacing.py --write src examples tests
+    uvx --from {{ spacing }} semantic-spacing --write src examples tests
     cargo fmt --all
 
 # Run the local checks.
@@ -10,8 +13,8 @@ verify: lint test
 # Lint every feature combination so opt-in modules cannot rot.
 lint:
     cargo fmt --all -- --check
-    python3 -B scripts/semantic_spacing.py --check src examples tests
-    python3 -B -m unittest discover -s scripts -p 'test_*.py'
+    uvx --from {{ spacing }} semantic-spacing --check src examples tests
+    uv run --no-project --with {{ spacing }} python -B -m unittest discover -s {{ spacing }}/tests
     cargo clippy --locked --all-targets --no-default-features -- -D warnings
     for features in http widget events; do \
         cargo clippy --locked --all-targets --no-default-features --features "$features" -- -D warnings || exit 1; \

@@ -1,9 +1,9 @@
 //! Compose an MCP endpoint, a health check, and a hardened HTTP front door into
 //! an Axum router, then serve it with a bounded shutdown drain.
 //!
-//! Every route shares the same front door: a `Host` allowlist, an in-flight
-//! request cap, a body-inclusive deadline, security response headers, and one
-//! structured `tracing` event per request.
+//! Every route shares the same front door: a `Host` allowlist, an optional
+//! same-origin check, an in-flight request cap, a body-inclusive deadline,
+//! security response headers, and one structured `tracing` event per request.
 
 use std::{
     fmt, io,
@@ -18,7 +18,7 @@ use axum::{
     body::{Body, Bytes, HttpBody, to_bytes},
     extract::{Request, State},
     handler::Handler,
-    http::{HeaderValue, StatusCode, Uri, header, uri::Authority},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post_service},
@@ -68,6 +68,7 @@ pub struct HttpConfig {
     service: String,
     version: String,
     public_origin: Option<PublicOrigin>,
+    same_origin: bool,
     extra_hosts: Vec<String>,
     request_timeout: Duration,
     max_concurrent_requests: usize,
@@ -99,6 +100,8 @@ pub enum ConfigError {
     InvalidPublicBaseUrl,
     #[error("auth requires a public base URL to name the protected resource")]
     AuthRequiresPublicBaseUrl,
+    #[error("the same-origin check requires a public base URL to compare against")]
+    SameOriginRequiresPublicBaseUrl,
     #[error("events require auth so each subscription has a principal")]
     EventsRequireAuth,
 }
@@ -133,6 +136,7 @@ impl HttpConfig {
             service,
             version,
             public_origin: None,
+            same_origin: false,
             extra_hosts: Vec::new(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
@@ -172,6 +176,25 @@ impl HttpConfig {
         self.extra_hosts
             .extend(hosts.into_iter().map(|host| normalize_host(&host.into())));
         self
+    }
+
+    /// Answers `403` to a request on any route, public ones included, when one
+    /// of its `Origin` headers differs from the public origin. Requests without
+    /// an `Origin` header pass, since non-browser clients rarely send one.
+    ///
+    /// The comparison is exact. Give [`Self::with_public_base_url`] the origin
+    /// as browsers send it, without a default port.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless [`Self::with_public_base_url`] ran first.
+    pub fn with_same_origin(mut self) -> Result<Self, ConfigError> {
+        if self.public_origin.is_none() {
+            return Err(ConfigError::SameOriginRequiresPublicBaseUrl);
+        }
+
+        self.same_origin = true;
+        Ok(self)
     }
 
     /// Sets the body-inclusive deadline for each request.
@@ -303,6 +326,7 @@ impl fmt::Debug for HttpConfig {
                 "public_base_url",
                 &self.public_origin.as_ref().map(|origin| &origin.origin),
             )
+            .field("same_origin", &self.same_origin)
             .field("allowed_hosts", &self.allowed_hosts())
             .field("request_timeout", &self.request_timeout)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
@@ -342,6 +366,7 @@ struct Health {
 /// State shared by the front-door middleware.
 struct FrontDoor {
     allowed_hosts: Vec<String>,
+    allowed_origin: Option<String>,
     permits: Arc<Semaphore>,
     request_timeout: Duration,
     redact_path: Option<PathRedactor>,
@@ -424,6 +449,11 @@ pub fn router_with_mcp(config: HttpConfig, mcp: MethodRouter) -> Router {
 /// puts everything behind the front door.
 fn assemble(config: HttpConfig, mcp: MethodRouter) -> Router {
     let allowed_hosts = config.allowed_hosts();
+    let allowed_origin = config
+        .public_origin
+        .as_ref()
+        .filter(|_| config.same_origin)
+        .map(|public| public.origin.clone());
     let mut app = Router::new().route("/mcp", mcp);
 
     // Route layers wrap only the routes present when they are added, so events
@@ -454,6 +484,7 @@ fn assemble(config: HttpConfig, mcp: MethodRouter) -> Router {
 
     let front = Arc::new(FrontDoor {
         allowed_hosts,
+        allowed_origin,
         permits: Arc::new(Semaphore::new(config.max_concurrent_requests)),
         request_timeout: config.request_timeout,
         redact_path: config.redact_path,
@@ -461,6 +492,7 @@ fn assemble(config: HttpConfig, mcp: MethodRouter) -> Router {
 
     app.merge(config.routes)
         .layer(middleware::from_fn_with_state(front.clone(), limit))
+        .layer(middleware::from_fn_with_state(front.clone(), check_origin))
         .layer(middleware::from_fn_with_state(front.clone(), check_host))
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(front, log_request))
@@ -562,6 +594,30 @@ async fn check_host(State(front): State<Arc<FrontDoor>>, request: Request, next:
     next.run(request).await
 }
 
+/// Rejects requests with an `Origin` other than the public origin when
+/// [`HttpConfig::with_same_origin`] is on.
+async fn check_origin(
+    State(front): State<Arc<FrontDoor>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(allowed) = &front.allowed_origin
+        && request
+            .headers()
+            .get_all(header::ORIGIN)
+            .iter()
+            .any(|origin| origin != allowed.as_str())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "Forbidden: Origin header is not allowed",
+        )
+            .into_response();
+    }
+
+    next.run(request).await
+}
+
 /// Caps in-flight requests and ends each response at the request deadline,
 /// streamed body included.
 async fn limit(State(front): State<Arc<FrontDoor>>, request: Request, next: Next) -> Response {
@@ -635,6 +691,26 @@ impl HttpBody for BudgetedBody {
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
+}
+
+/// Names the MCP client behind a request for a log line: `"openai"`, `"grok"`,
+/// or `"other"`.
+///
+/// It looks for `openai`, then `grok`, anywhere in the `User-Agent`, ignoring
+/// case, so it covers `openai-mcp/` and `grok-connectors-manager/`. Clients
+/// choose their own `User-Agent`, so never use the label for access control.
+#[must_use]
+pub fn client_label(headers: &HeaderMap) -> &'static str {
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    ["openai", "grok"]
+        .into_iter()
+        .find(|name| agent.contains(name))
+        .unwrap_or("other")
 }
 
 fn normalize_host(host: &str) -> String {

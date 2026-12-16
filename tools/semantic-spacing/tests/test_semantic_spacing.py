@@ -1,4 +1,4 @@
-"""Focused regression tests for scripts/semantic_spacing.py."""
+"""Focused regression tests for the semantic_spacing module."""
 
 from __future__ import annotations
 
