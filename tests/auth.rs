@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    io::Write,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -47,6 +48,20 @@ const PUBLIC_BASE_URL: &str = "https://mcp.example.com";
 const RESOURCE: &str = "https://mcp.example.com/mcp";
 const METADATA_URL: &str = "https://mcp.example.com/.well-known/oauth-protected-resource/mcp";
 const INTROSPECTION_BASIC: &str = "Basic bWNwLWNsaWVudDpzM2NyZXQ=";
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 struct Whoami;
@@ -241,7 +256,11 @@ fn jwt_config(issuer: &str) -> JwtConfig {
 
 /// Starts a protected MCP server and returns its base URL.
 async fn start_protected(issuer: &str, verifier: impl TokenVerifier) -> String {
-    let auth = ResourceServer::new(issuer, verifier)
+    start_server(ResourceServer::new(issuer, verifier)).await
+}
+
+async fn start_server(auth: ResourceServer) -> String {
+    let auth = auth
         .with_required_scopes(["mcp:read"])
         .with_scopes_supported(["mcp:read", "mcp:write"])
         .with_resource_name("Test MCP");
@@ -801,6 +820,66 @@ async fn composite_reaches_static_tokens_while_the_jwks_is_down() {
 }
 
 #[tokio::test]
+async fn expected_subject_applies_to_every_verifier_in_a_chain() {
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let issuer = Issuer::default();
+    let signer = current_key();
+    issuer.publish(&[&signer]);
+    let url = issuer.start().await;
+    let keys = static_tokens().with_token(
+        "mcpk_owner",
+        AuthContext {
+            subject: "owner".into(),
+            scopes: vec!["mcp:read".into()],
+            ..AuthContext::default()
+        },
+    );
+    let verifier = CompositeVerifier::new(keys).or(JwtVerifier::new(jwt_config(&url)).unwrap());
+    let base = start_server(ResourceServer::new(&url, verifier).with_subject("owner")).await;
+    let client = client();
+
+    for token in ["mcpk_owner", &signer.sign(&claims(&url))] {
+        let answer = whoami(&client, &base, Some(token)).await;
+
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert_eq!(answer.caller()["subject"], "owner");
+    }
+
+    let unknown = whoami(&client, &base, Some("mcpk_unknown")).await;
+    let mut foreign = with(claims(&url), "sub", json!("intruder"));
+    let foreign_token = signer.sign(&foreign);
+    foreign["scope"] = json!("");
+    let unscoped_token = signer.sign(&foreign);
+
+    for token in ["mcpk_script", &foreign_token, &unscoped_token] {
+        let answer = whoami(&client, &base, Some(token)).await;
+
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer.challenge, Some(invalid_token_challenge()));
+        assert_eq!(answer.challenge, unknown.challenge);
+        assert_eq!(answer.body, unknown.body);
+    }
+
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let logs: String = logs
+        .lines()
+        .filter(|line| line.contains(" mcp_kit::"))
+        .collect();
+
+    assert!(logs.contains("reason=subject mismatch"), "{logs}");
+    assert!(!logs.contains("intruder"), "{logs}");
+    assert!(!logs.contains("script"), "{logs}");
+}
+
+#[tokio::test]
 async fn introspection_admits_active_tokens_for_this_resource() {
     let issuer = Issuer::default();
     let issuer_url = issuer.start().await;
@@ -974,21 +1053,6 @@ fn dev_requires_the_bound_loopback_origin() {
     }
 }
 
-struct OwnerOnly(JwtVerifier);
-
-impl TokenVerifier for OwnerOnly {
-    fn verify<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<AuthContext, AuthError>> {
-        Box::pin(async move {
-            let context = self.0.verify(token).await?;
-            if context.subject != "owner" {
-                return Err(AuthError::InvalidToken("wrong owner".into()));
-            }
-
-            Ok(context)
-        })
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dev_profile() {
     // Run each environment in a fresh process. Other tests may be verifying
@@ -1086,8 +1150,9 @@ async fn dev_profile() {
         return;
     }
 
-    let auth =
-        ResourceServer::new(issuer, OwnerOnly(result.unwrap())).with_required_scopes(["mcp:read"]);
+    let auth = ResourceServer::new(issuer, result.unwrap())
+        .with_subject("owner")
+        .with_required_scopes(["mcp:read"]);
     let config = HttpConfig::new("dev", "1")
         .unwrap()
         .with_public_base_url(&origin)

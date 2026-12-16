@@ -10,7 +10,8 @@
 //!
 //! A [`ResourceServer`] maps verifier outcomes to HTTP statuses:
 //!
-//! - `401` for a missing token or [`AuthError::InvalidToken`]
+//! - `401` for a missing token, [`AuthError::InvalidToken`], or a subject other than
+//!   [`ResourceServer::with_subject`]
 //! - `403` with `insufficient_scope` for a missing required scope
 //! - `503` for [`AuthError::Unavailable`], so an issuer outage never looks like a bad token
 //! - `500` for [`AuthError::Internal`]
@@ -160,6 +161,7 @@ impl TokenVerifier for CompositeVerifier {
 pub struct ResourceServer {
     issuer: String,
     verifier: Arc<dyn TokenVerifier>,
+    subject: Option<String>,
     scopes_supported: Vec<String>,
     required_scopes: Vec<String>,
     resource_name: Option<String>,
@@ -172,10 +174,20 @@ impl ResourceServer {
         Self {
             issuer: normalize_issuer(issuer.into()),
             verifier: Arc::new(verifier),
+            subject: None,
             scopes_supported: Vec::new(),
             required_scopes: Vec::new(),
             resource_name: None,
         }
+    }
+
+    /// Admits only tokens whose [`AuthContext::subject`] is exactly `subject`,
+    /// whichever verifier admitted them. Other tokens receive the same `401` as
+    /// an invalid token.
+    #[must_use]
+    pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
+        self
     }
 
     /// Requires every token to grant all of `scopes`, whichever verifier
@@ -234,6 +246,7 @@ impl ResourceServer {
 
         let gate = Arc::new(Gate {
             verifier: self.verifier,
+            subject: self.subject,
             required_scopes: self.required_scopes,
             metadata_url,
         });
@@ -277,11 +290,25 @@ async fn metadata_response(metadata: Arc<Value>) -> Response {
 
 struct Gate {
     verifier: Arc<dyn TokenVerifier>,
+    subject: Option<String>,
     required_scopes: Vec<String>,
     metadata_url: String,
 }
 
 impl Gate {
+    async fn verify(&self, token: &str) -> Result<AuthContext, AuthError> {
+        let context = self.verifier.verify(token).await?;
+        if self
+            .subject
+            .as_ref()
+            .is_some_and(|subject| *subject != context.subject)
+        {
+            return Err(invalid("subject mismatch"));
+        }
+
+        Ok(context)
+    }
+
     fn challenge(&self, status: StatusCode, error: Option<&str>, scope: Option<&str>) -> Response {
         let mut value = format!("Bearer resource_metadata=\"{}\"", self.metadata_url);
 
@@ -309,8 +336,8 @@ impl Gate {
     }
 }
 
-/// Admits requests carrying a token that the verifier accepts and that grants
-/// every required scope.
+/// Admits requests carrying a token that the verifier accepts, that belongs to
+/// the expected subject, and that grants every required scope.
 async fn require_bearer(
     State(gate): State<Arc<Gate>>,
     mut request: Request,
@@ -321,7 +348,7 @@ async fn require_bearer(
         Bearer::Malformed => {
             return gate.challenge(StatusCode::UNAUTHORIZED, Some("invalid_token"), None);
         }
-        Bearer::Token(token) => gate.verifier.verify(token).await,
+        Bearer::Token(token) => gate.verify(token).await,
     };
 
     let context = match verified {

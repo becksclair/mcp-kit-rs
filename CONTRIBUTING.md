@@ -2,7 +2,7 @@
 
 Follow the setup in [README.md](README.md). Run `just fmt` after editing and
 `just verify` before sending a change. Verification checks Rust formatting,
-semantic spacing, the spacing script tests, Clippy, nextest, and doc tests.
+semantic spacing, the spacing tool's tests, Clippy, nextest, and doc tests.
 Validate workflow edits with `actionlint`.
 
 ## Where to add a behavior
@@ -10,8 +10,8 @@ Validate workflow edits with `actionlint`.
 Each module sits behind a Cargo feature and owns one concern.
 
 - [`http`](src/http.rs) owns service identity, the Axum routes, the rmcp
-  transport, the front-door middleware (`Host` allowlist, concurrency cap,
-  deadline, security headers, request log), and listener shutdown.
+  transport, the front-door middleware (`Host` allowlist, same-origin check,
+  concurrency cap, deadline, security headers, request log), and listener shutdown.
 - [`auth`](src/auth/mod.rs) owns bearer verification for `/mcp` and RFC 9728
   metadata. Verifiers live in their own files under `src/auth/`. Token issuance
   stays in sky-auth.
@@ -63,3 +63,8 @@ flow, and before assertion groups in Rust tests. `just verify` rejects missing
 gaps at those boundaries. Other boundaries require judgment. For example, the
 gap between creating the HTTP client and making the first request helps the
 reader find the start of the test action.
+
+The checker lives in [tools/semantic-spacing](tools/semantic-spacing) and uses
+only the Python standard library. Other repositories run it from a pinned
+commit of this one, so keep its flags, output and exit codes stable. `just`
+builds it from your checkout, and `just lint` runs its tests.

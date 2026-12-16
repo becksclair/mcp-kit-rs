@@ -15,7 +15,10 @@ use axum::{
     routing::get,
 };
 use mcp_kit::http::{self, ConfigError, HttpConfig};
-use reqwest::{Client, Method, StatusCode, header};
+use reqwest::{
+    Client, Method, StatusCode,
+    header::{self, HeaderMap, HeaderValue},
+};
 use rmcp::{
     ServerHandler,
     model::{ProtocolVersion, ServerCapabilities, ServerConfig},
@@ -359,6 +362,102 @@ async fn admits_only_public_loopback_and_extra_hosts() {
         .unwrap();
 
     assert_eq!(rebound_mcp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn same_origin_check_covers_every_route() {
+    const PUBLIC: &str = "https://mcp.example.com";
+    let routes = Router::new().route("/custom", get(|| async { "custom" }));
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_public_base_url("https://MCP.example.com/")
+        .unwrap()
+        .with_logo(&b"png"[..])
+        .merge(routes);
+    #[cfg(feature = "auth")]
+    let config = {
+        use mcp_kit::auth::{ResourceServer, StaticTokenVerifier};
+
+        let auth = ResourceServer::new("https://auth.example.com", StaticTokenVerifier::new());
+        config.with_auth(auth).unwrap()
+    };
+
+    let open = start(http::router(config.clone(), || Ok(TestTools::default()))).await;
+    let config = config.with_same_origin().unwrap();
+    let strict = start(http::router(config, || Ok(TestTools::default()))).await;
+    let client = client();
+
+    for path in [
+        "/mcp",
+        "/healthz",
+        "/logo.png",
+        "/custom",
+        "/missing",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let status = async |server: &Server, origins: &[&str]| {
+            let mut request = client.get(format!("{}{path}", server.base));
+            for origin in origins {
+                request = request.header(header::ORIGIN, *origin);
+            }
+
+            request.send().await.unwrap().status()
+        };
+        let usual = status(&open, &[]).await;
+
+        assert_ne!(usual, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(status(&open, &["https://evil.test"]).await, usual, "{path}");
+
+        for origins in [&[][..], &[PUBLIC], &[PUBLIC, PUBLIC]] {
+            assert_eq!(status(&strict, origins).await, usual, "{path} {origins:?}");
+        }
+
+        for origins in [
+            &["https://evil.test"][..],
+            &["null"],
+            &[""],
+            &["http://mcp.example.com"],
+            &["https://mcp.example.com:8443"],
+            &["https://mcp.example.com.evil.test"],
+            &[PUBLIC, "https://evil.test"],
+            &["https://evil.test", PUBLIC],
+        ] {
+            assert_eq!(
+                status(&strict, origins).await,
+                StatusCode::FORBIDDEN,
+                "{path} {origins:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn same_origin_check_requires_a_public_base_url() {
+    let error = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_same_origin()
+        .unwrap_err();
+
+    assert_eq!(error, ConfigError::SameOriginRequiresPublicBaseUrl);
+}
+
+#[test]
+fn client_label_recognizes_known_user_agents() {
+    for (agent, label) in [
+        ("openai-mcp/1.0.0", "openai"),
+        ("Mozilla/5.0 (compatible; OpenAI-Connector)", "openai"),
+        ("grok-connectors-manager/2.1", "grok"),
+        ("Mozilla/5.0 Grok", "grok"),
+        ("curl/8.9.1", "other"),
+        ("", "other"),
+    ] {
+        let headers = HeaderMap::from_iter([(header::USER_AGENT, HeaderValue::from_static(agent))]);
+
+        assert_eq!(http::client_label(&headers), label, "{agent}");
+    }
+
+    assert_eq!(http::client_label(&HeaderMap::new()), "other");
 }
 
 #[test]
