@@ -19,7 +19,7 @@ pub struct GrantStatusConfig {
 
 impl GrantStatusConfig {
     /// Use the issuer's dedicated status secret for this exact resource URI.
-    /// The issuer must use HTTPS except for local loopback testing.
+    /// The issuer must use HTTPS except on `127.0.0.1` or `[::1]`.
     pub fn new(
         issuer: impl AsRef<str>,
         resource: impl Into<String>,
@@ -106,7 +106,8 @@ impl GrantStatusClient {
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
             || config.resource.trim().is_empty()
-            || config.secret.trim().is_empty()
+            || config.secret.is_empty()
+            || !config.secret.bytes().all(|byte| byte.is_ascii_graphic())
         {
             return Err(GrantStatusError::Configuration);
         }

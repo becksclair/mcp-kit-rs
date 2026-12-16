@@ -1254,6 +1254,16 @@ async fn status_errors_never_establish_inactivity() {
 }
 
 #[test]
+fn malformed_status_secret_is_a_configuration_error() {
+    let config = GrantStatusConfig::new("https://issuer.example.com", RESOURCE, "key\n");
+
+    assert!(matches!(
+        GrantStatusClient::new(config),
+        Err(GrantStatusError::Configuration)
+    ));
+}
+
+#[test]
 fn status_rejects_plaintext_remote_issuers() {
     let config = GrantStatusConfig::new("http://issuer.example.com", RESOURCE, "resource-key");
 
