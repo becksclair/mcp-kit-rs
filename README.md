@@ -74,7 +74,9 @@ let config = HttpConfig::new("tidal", env!("CARGO_PKG_VERSION"))?
   `401` as an invalid token, and the subject is never logged or returned.
 - `with_same_origin` answers `403` when any `Origin` header differs from the
   public base URL. It covers every route, including `/healthz` and the metadata
-  routes. Requests without an `Origin` header pass.
+  routes. Requests without an `Origin` header pass. Hosts load `WidgetAssets`
+  files from their own origin, so the check blocks them. Inline the widget with
+  `widget_file!` instead.
 
 `http::client_label(request.headers())` returns `"openai"`, `"grok"` or
 `"other"` from the `User-Agent`, for a connector's own log line. It is not

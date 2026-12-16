@@ -182,6 +182,9 @@ impl HttpConfig {
     /// of its `Origin` headers differs from the public origin. Requests without
     /// an `Origin` header pass, since non-browser clients rarely send one.
     ///
+    /// Do not combine this with hosted widget assets. MCP hosts load them from
+    /// their own origin, so the check blocks them. Inline the widget instead.
+    ///
     /// The comparison is exact. Give [`Self::with_public_base_url`] the origin
     /// as browsers send it, without a default port.
     ///
