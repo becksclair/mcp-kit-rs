@@ -1,4 +1,4 @@
-//! Building blocks for stateless MCP resource servers.
+//! Building blocks for MCP resource servers, stateless by default.
 //!
 //! Each module sits behind a Cargo feature: `http` and `auth` are on by
 //! default, and `widget` and `events` are opt-in.

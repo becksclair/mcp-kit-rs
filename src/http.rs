@@ -1,5 +1,5 @@
-//! Compose a stateless MCP endpoint, a health check, and a hardened HTTP front
-//! door into an Axum router, then serve it with a bounded shutdown drain.
+//! Compose an MCP endpoint, a health check, and a hardened HTTP front door into
+//! an Axum router, then serve it with a bounded shutdown drain.
 //!
 //! Every route shares the same front door: a `Host` allowlist, an in-flight
 //! request cap, a body-inclusive deadline, security response headers, and one
@@ -15,12 +15,13 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes, HttpBody},
+    body::{Body, Bytes, HttpBody, to_bytes},
     extract::{Request, State},
+    handler::Handler,
     http::{HeaderValue, StatusCode, Uri, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post_service},
+    routing::{MethodRouter, get, post_service},
     serve::ListenerExt,
 };
 use http_body::{Frame, SizeHint};
@@ -60,7 +61,8 @@ const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 /// embedded in URLs.
 pub type PathRedactor = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
-/// Service identity and front-door settings for [`router`].
+/// Service identity and front-door settings for [`router`] and
+/// [`router_with_mcp`].
 #[derive(Clone)]
 pub struct HttpConfig {
     service: String,
@@ -72,6 +74,7 @@ pub struct HttpConfig {
     body_limit: usize,
     redact_path: Option<PathRedactor>,
     logo: Option<Bytes>,
+    health: Option<MethodRouter>,
     routes: Router,
     #[cfg(feature = "auth")]
     auth: Option<crate::auth::ResourceServer>,
@@ -136,6 +139,7 @@ impl HttpConfig {
             body_limit: DEFAULT_BODY_LIMIT,
             redact_path: None,
             logo: None,
+            health: None,
             routes: Router::new(),
             #[cfg(feature = "auth")]
             auth: None,
@@ -206,6 +210,26 @@ impl HttpConfig {
     #[must_use]
     pub fn with_logo(mut self, bytes: impl Into<Bytes>) -> Self {
         self.logo = Some(bytes.into());
+        self
+    }
+
+    /// Replaces the `GET /healthz` handler, so a service can check its own
+    /// dependencies and choose the status and body. The route stays public and
+    /// behind the front door.
+    ///
+    /// ```
+    /// use axum::{Json, http::StatusCode};
+    /// use mcp_kit::http::HttpConfig;
+    /// use serde_json::json;
+    ///
+    /// let config = HttpConfig::new("my-server", "1.0.0")?.with_health(|| async {
+    ///     (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false})))
+    /// });
+    /// # Ok::<(), mcp_kit::http::ConfigError>(())
+    /// ```
+    #[must_use]
+    pub fn with_health<T: 'static>(mut self, handler: impl Handler<T, ()>) -> Self {
+        self.health = Some(get(handler));
         self
     }
 
@@ -333,18 +357,74 @@ pub fn router<S: ServerHandler>(
     config: HttpConfig,
     make_handler: impl Fn() -> io::Result<S> + Send + Sync + 'static,
 ) -> Router {
-    let allowed_hosts = config.allowed_hosts();
     let transport = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        .with_allowed_hosts(allowed_hosts.clone())
+        .with_allowed_hosts(config.allowed_hosts())
         .with_max_request_body_bytes(config.body_limit);
     let mcp = StreamableHttpService::new(
         make_handler,
         Arc::<NeverSessionManager>::default(),
         transport,
     );
-    let mut app = Router::new().route("/mcp", post_service(mcp));
+
+    assemble(config, post_service(mcp))
+}
+
+/// Builds the same router as [`router`] around a caller-supplied `/mcp` route,
+/// for servers that need their own rmcp transport settings, such as sessions.
+///
+/// Auth, Events, and the front door wrap every method of `mcp`. Requests that
+/// reach it have passed the `Host` allowlist and the bearer check, and their
+/// bodies are buffered up to [`HttpConfig::with_body_limit`]. The caller ties
+/// session IDs to principals, in a layer on `mcp` so `GET` and `DELETE` are
+/// covered.
+///
+/// [`HttpConfig::with_request_timeout`] also ends event streams, and each open
+/// stream counts toward [`HttpConfig::with_max_concurrent_requests`].
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use axum::{Router, routing::any_service};
+/// use mcp_kit::http::{self, HttpConfig};
+/// use rmcp::{
+///     ServerHandler,
+///     transport::streamable_http_server::{
+///         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+///     },
+/// };
+///
+/// fn app<S: ServerHandler>(config: HttpConfig, handler: S) -> Router
+/// where
+///     S: Clone + Sync,
+/// {
+///     // The front door has already checked `Host` against the config, while
+///     // rmcp alone admits only loopback names.
+///     let transport = StreamableHttpServerConfig::default().disable_allowed_hosts();
+///     let mcp = StreamableHttpService::new(
+///         move || Ok(handler.clone()),
+///         Arc::<LocalSessionManager>::default(),
+///         transport,
+///     );
+///
+///     http::router_with_mcp(config, any_service(mcp))
+/// }
+/// ```
+pub fn router_with_mcp(config: HttpConfig, mcp: MethodRouter) -> Router {
+    let mcp = mcp.layer(middleware::from_fn_with_state(
+        config.body_limit,
+        limit_body,
+    ));
+
+    assemble(config, mcp)
+}
+
+/// Wraps the `/mcp` route with Events and auth, adds the public routes, and
+/// puts everything behind the front door.
+fn assemble(config: HttpConfig, mcp: MethodRouter) -> Router {
+    let allowed_hosts = config.allowed_hosts();
+    let mut app = Router::new().route("/mcp", mcp);
 
     // Route layers wrap only the routes present when they are added, so events
     // runs inside auth and neither touches the public routes merged below.
@@ -358,12 +438,15 @@ pub fn router<S: ServerHandler>(
         app = auth.protect(app, &public.origin);
     }
 
-    let health = Arc::new(Health {
-        ok: true,
-        service: config.service,
-        version: config.version,
+    let health = config.health.unwrap_or_else(|| {
+        let health = Arc::new(Health {
+            ok: true,
+            service: config.service,
+            version: config.version,
+        });
+        get(move || async move { Json(health) })
     });
-    app = app.route("/healthz", get(move || async move { Json(health) }));
+    app = app.route("/healthz", health);
 
     if let Some(logo) = config.logo {
         app = app.route("/logo.png", get(move || async move { logo_response(logo) }));
@@ -508,6 +591,18 @@ async fn limit(State(front): State<Arc<FrontDoor>>, request: Request, next: Next
             _permit: permit,
         })
     })
+}
+
+/// Buffers a request body for a caller-supplied `/mcp` route and answers `413`
+/// when it exceeds the limit. [`router`] leaves this to rmcp.
+async fn limit_body(State(limit): State<usize>, request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, limit).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
 /// A response body that holds its concurrency permit until it finishes and

@@ -2,12 +2,15 @@ use std::{
     convert::Infallible,
     io::Write,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use axum::{
-    Router,
+    Json, Router,
     body::{Body, Bytes},
     routing::get,
 };
@@ -224,6 +227,55 @@ async fn serves_health_and_stateless_mcp_over_tcp() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn custom_health_chooses_its_status_and_body_behind_the_front_door() {
+    let storage_up = Arc::new(AtomicBool::new(false));
+    let storage = storage_up.clone();
+    let config = HttpConfig::new("test-mcp", "1.2.3")
+        .unwrap()
+        .with_health(move || async move {
+            if storage.load(Ordering::Relaxed) {
+                (StatusCode::OK, Json(json!({"ok": true, "role": "demo"})))
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false})))
+            }
+        });
+    let server = start(http::router(config, || Ok(TestTools::default()))).await;
+    let client = client();
+    let url = format!("{}/healthz", server.base);
+
+    let unhealthy = client.get(&url).send().await.unwrap();
+
+    assert_eq!(unhealthy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unhealthy.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        unhealthy.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(
+        unhealthy.json::<Value>().await.unwrap(),
+        json!({"ok": false})
+    );
+
+    storage_up.store(true, Ordering::Relaxed);
+    let healthy = client.get(&url).send().await.unwrap();
+
+    assert_eq!(healthy.status(), StatusCode::OK);
+    assert_eq!(
+        healthy.json::<Value>().await.unwrap(),
+        json!({"ok": true, "role": "demo"})
+    );
+
+    let denied = client
+        .get(&url)
+        .header(header::HOST, "other.example")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

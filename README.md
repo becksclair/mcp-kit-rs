@@ -1,6 +1,6 @@
 # mcp-kit-rs
 
-Composable Rust components for stateless MCP resource servers. Callers keep
+Composable Rust components for MCP resource servers, stateless by default. Callers keep
 their tools in rmcp's `#[tool_router]`; `mcp-kit` supplies the HTTP front door,
 bearer-token verification, widget hosting, and MCP Events plumbing around them.
 OAuth issuance belongs to [sky-auth](https://auth.heliasar.com). This crate only
@@ -8,7 +8,7 @@ verifies its tokens.
 
 | Feature | Default | Module | Provides |
 | --- | --- | --- | --- |
-| `http` | yes | `mcp_kit::http` | `POST /mcp`, `GET /healthz`, `Host` allowlist, concurrency cap, body-inclusive timeout, security headers, request logs, `TCP_NODELAY`, bounded shutdown drain |
+| `http` | yes | `mcp_kit::http` | `POST /mcp` or a caller-supplied `/mcp` route, `GET /healthz`, `Host` allowlist, concurrency cap, body-inclusive timeout, security headers, request logs, `TCP_NODELAY`, bounded shutdown drain |
 | `auth` | yes | `mcp_kit::auth` | RFC 9728 metadata, RFC 6750 challenges, JWKS JWT (`EdDSA`, `RS256`), RFC 7662 introspection, static tokens, `CompositeVerifier` |
 | `widget` | no | `mcp_kit::widget` | `ui://` resource metadata, dual MCP Apps and ChatGPT CSP, hashed asset serving with stale-entry remapping |
 | `events` | no (implies `auth`) | `mcp_kit::events` | `io.modelcontextprotocol/events` (`2026-07-28`) webhook subscriptions, Standard Webhooks signing, SSRF-hardened verification echo |
@@ -81,6 +81,44 @@ resource secret as a bearer credential. It needs no user token. Only HTTP
 200 with a boolean `active` gives a decision. Errors leave status unknown.
 Defer delivery and preserve the grant while retrying a transient failure or
 correcting configuration. The client never follows redirects.
+
+## Keep sessions or report your own health
+
+`http::router` serves `/mcp` without sessions. To configure rmcp's transport
+yourself, for example to keep sessions for `2025-11-25` clients, build the
+service and pass it to `http::router_with_mcp`. Auth, Events, the front door,
+and the other routes stay the same.
+
+```rust,ignore
+let transport = StreamableHttpServerConfig::default().disable_allowed_hosts();
+let mcp = StreamableHttpService::new(
+    || Ok(Demo::new()),
+    Arc::<LocalSessionManager>::default(),
+    transport,
+);
+let config = config.with_health(move || async move {
+    match storage.ping().await {
+        Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false}))),
+    }
+});
+let router = http::router_with_mcp(config, any_service(mcp));
+```
+
+- Call `disable_allowed_hosts()` because rmcp admits only loopback names by
+  default. The front door has already checked `Host` against your config.
+- `with_body_limit` applies to your route. rmcp also has its own 4 MiB limit, so
+  raise `with_max_request_body_bytes` as well if you need larger bodies.
+- `with_request_timeout` ends event streams too. A client can reconnect to its
+  session afterward. Each open stream counts toward
+  `with_max_concurrent_requests`.
+- The bearer check runs on every request but does not tie a session to the
+  principal that opened it. Check that in a layer on the route you pass in. It
+  sees `AuthContext` on every method, while rmcp never calls your handler for
+  `GET` or `DELETE`.
+
+`with_health` replaces the default `GET /healthz` response. The route needs no
+token, so leave private details out of the body.
 
 ## Embed a widget in a connector
 
