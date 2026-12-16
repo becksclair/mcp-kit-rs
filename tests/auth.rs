@@ -26,9 +26,9 @@ use jsonwebtoken::{
 use mcp_kit::{
     BoxFuture,
     auth::{
-        AuthContext, AuthError, CompositeVerifier, DevProfileError, IntrospectionConfig,
-        IntrospectionVerifier, JwtConfig, JwtVerifier, ResourceServer, StaticTokenVerifier,
-        TokenVerifier,
+        AuthContext, AuthError, CompositeVerifier, DevProfileError, GrantStatus, GrantStatusClient,
+        GrantStatusConfig, GrantStatusError, IntrospectionConfig, IntrospectionVerifier, JwtConfig,
+        JwtVerifier, ResourceServer, StaticTokenVerifier, TokenVerifier,
     },
     http::{self, HttpConfig},
 };
@@ -66,6 +66,7 @@ impl Whoami {
             "scopes": context.scopes,
             "audience": context.audience,
             "token_id": context.token_id,
+            "grant_id": context.grant_id,
             "expires_at": context.expires_at,
         })
         .to_string()
@@ -98,6 +99,7 @@ impl Issuer {
         let app = Router::new()
             .route(&format!("{path}/.well-known/jwks.json"), get(serve_jwks))
             .route(&format!("{path}/introspect"), post(introspect))
+            .route(&format!("{path}/grants/status"), post(grant_status))
             .with_state(self.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}{path}", listener.local_addr().unwrap());
@@ -344,6 +346,7 @@ async fn admits_eddsa_and_rs256_tokens_and_exposes_auth_context_to_tools() {
     assert_eq!(caller["scopes"], json!(["mcp:read", "mcp:write"]));
     assert_eq!(caller["audience"], json!([RESOURCE]));
     assert_eq!(caller["token_id"], "token-1");
+    assert_eq!(caller["grant_id"], Value::Null);
     assert!(caller["expires_at"].as_u64().unwrap() > now());
 
     let array_audience = with(
@@ -358,6 +361,53 @@ async fn admits_eddsa_and_rs256_tokens_and_exposes_auth_context_to_tools() {
         rs256.caller()["audience"],
         json!(["https://other.example.com/mcp", RESOURCE])
     );
+}
+
+#[tokio::test]
+async fn verified_grant_tracks_authorization_across_token_rotation() {
+    let issuer = Issuer::default();
+    let signer = current_key();
+    issuer.publish(&[&signer]);
+    let url = issuer.start().await;
+    let verifier = JwtVerifier::new(jwt_config(&url)).unwrap();
+    let base = start_protected(&url, verifier).await;
+    let client = client();
+
+    for (jti, grant) in [
+        ("token-1", "grant-a"),
+        ("token-2", "grant-a"),
+        ("token-3", "grant-b"),
+    ] {
+        let mut token = claims(&url);
+        token["jti"] = json!(jti);
+        token["grant_id"] = json!(grant);
+        let caller = whoami(&client, &base, Some(&signer.sign(&token)))
+            .await
+            .caller();
+
+        assert_eq!(caller["token_id"], jti);
+        assert_eq!(caller["grant_id"], grant);
+    }
+}
+
+#[tokio::test]
+async fn unrelated_grant_extensions_do_not_change_jwt_admission() {
+    let issuer = Issuer::default();
+    let signer = current_key();
+    issuer.publish(&[&signer]);
+    let url = issuer.start().await;
+    let verifier = JwtVerifier::new(jwt_config(&url)).unwrap();
+
+    for extension in [json!(" "), json!(null), json!(42)] {
+        let token = signer.sign(&with(claims(&url), "grant_id", extension));
+
+        assert_eq!(verifier.verify(&token).await.unwrap().grant_id, None);
+    }
+
+    let token = signer.sign(&with(claims(&url), "grant_id", json!("private-grant")));
+    let context = verifier.verify(&token).await.unwrap();
+
+    assert!(!format!("{context:?}").contains("private-grant"));
 }
 
 #[tokio::test]
@@ -684,6 +734,7 @@ fn static_tokens() -> StaticTokenVerifier {
         "mcpk_script",
         AuthContext {
             subject: "script".into(),
+            grant_id: Some("must-not-inherit".into()),
             scopes: vec!["mcp:read".into()],
             ..AuthContext::default()
         },
@@ -737,6 +788,7 @@ async fn composite_reaches_static_tokens_while_the_jwks_is_down() {
 
     assert_eq!(script.status, StatusCode::OK);
     assert_eq!(script.caller()["subject"], "script");
+    assert_eq!(script.caller()["grant_id"], Value::Null);
     assert_eq!(
         issuer.hits(),
         0,
@@ -760,6 +812,7 @@ async fn introspection_admits_active_tokens_for_this_resource() {
         "client_id": "claude",
         "scope": "mcp:read",
         "jti": "token-2",
+        "grant_id": "grant-a",
         "exp": now() + 300,
     });
     issuer.introspection.lock().unwrap().extend([
@@ -788,6 +841,7 @@ async fn introspection_admits_active_tokens_for_this_resource() {
     assert_eq!(admitted.status, StatusCode::OK, "{}", admitted.body);
     assert_eq!(admitted.caller()["subject"], "owner");
     assert_eq!(admitted.caller()["token_id"], "token-2");
+    assert_eq!(admitted.caller()["grant_id"], "grant-a");
 
     for token in ["revoked", "foreign", "expired", "unknown"] {
         let answer = whoami(&client, &base, Some(token)).await;
@@ -821,6 +875,7 @@ async fn introspection_preserves_path_issuer() {
     let rejected = verifier.verify("missing-slash").await;
 
     assert_eq!(accepted.subject, "owner");
+    assert_eq!(accepted.grant_id, None);
     assert!(matches!(rejected, Err(AuthError::InvalidToken(_))));
 }
 
@@ -1079,4 +1134,141 @@ async fn dev_profile() {
             "{field}"
         );
     }
+}
+
+async fn grant_status(
+    State(issuer): State<Issuer>,
+    headers: HeaderMap,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some("Bearer resource-key")
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    assert_eq!(form.len(), 2);
+    let fields = form.into_iter().collect::<HashMap<_, _>>();
+
+    if fields["resource"] != RESOURCE {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if issuer.down.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"active": false})),
+        )
+            .into_response();
+    }
+
+    match fields["grant_id"].as_str() {
+        "opaque &+/=" => Json(json!({"active": true, "extra": 1})).into_response(),
+        "inactive" => Json(json!({"active": false})).into_response(),
+        "pending" => (StatusCode::ACCEPTED, Json(json!({"active": false}))).into_response(),
+        "limited" => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        "redirect" => axum::response::Redirect::temporary("/grants/status").into_response(),
+        "slow" => std::future::pending().await,
+        malformed => malformed.to_owned().into_response(),
+    }
+}
+
+#[tokio::test]
+async fn status_uses_only_resource_credentials_and_current_issuer_decision() {
+    let issuer = Issuer::default();
+    let url = issuer.start_at("/tenant").await;
+    let config = GrantStatusConfig::new(format!("{url}/"), RESOURCE, "resource-key");
+
+    assert!(!format!("{config:?}").contains("resource-key"));
+
+    let client = GrantStatusClient::new(config).unwrap();
+
+    assert_eq!(client.check("opaque &+/=").await, Ok(GrantStatus::Active));
+    assert_eq!(client.check("inactive").await, Ok(GrantStatus::Inactive));
+
+    issuer.down.store(true, Ordering::SeqCst);
+
+    assert_eq!(
+        client.check("opaque &+/=").await,
+        Err(GrantStatusError::Http(StatusCode::SERVICE_UNAVAILABLE))
+    );
+}
+
+#[tokio::test]
+async fn status_errors_never_establish_inactivity() {
+    let issuer = Issuer::default();
+    let url = issuer.start().await;
+    let config = GrantStatusConfig::new(&url, RESOURCE, "resource-key");
+    let client = GrantStatusClient::new(config.clone()).unwrap();
+
+    for (id, status) in [
+        ("pending", StatusCode::ACCEPTED),
+        ("limited", StatusCode::TOO_MANY_REQUESTS),
+        ("redirect", StatusCode::TEMPORARY_REDIRECT),
+    ] {
+        assert_eq!(client.check(id).await, Err(GrantStatusError::Http(status)));
+    }
+
+    for body in [
+        "{}",
+        "false",
+        "[false]",
+        r#"{"active":"false"}"#,
+        r#"{"active":true,"active":false}"#,
+        "private-grant",
+    ] {
+        assert_eq!(
+            client.check(body).await,
+            Err(GrantStatusError::InvalidResponse)
+        );
+    }
+
+    for (resource, secret, status) in [
+        (RESOURCE, "wrong", StatusCode::UNAUTHORIZED),
+        (
+            "https://other.example.com/mcp",
+            "resource-key",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let config = GrantStatusConfig::new(&url, resource, secret);
+        let client = GrantStatusClient::new(config).unwrap();
+
+        assert_eq!(
+            client.check("inactive").await,
+            Err(GrantStatusError::Http(status))
+        );
+    }
+
+    let impatient = GrantStatusClient::new(config.with_timeout(Duration::from_millis(50))).unwrap();
+
+    assert_eq!(
+        impatient.check("slow").await,
+        Err(GrantStatusError::Unavailable)
+    );
+    assert_eq!(
+        client.check(" ").await,
+        Err(GrantStatusError::MissingGrantId)
+    );
+}
+
+#[test]
+fn malformed_status_secret_is_a_configuration_error() {
+    let config = GrantStatusConfig::new("https://issuer.example.com", RESOURCE, "key\n");
+
+    assert!(matches!(
+        GrantStatusClient::new(config),
+        Err(GrantStatusError::Configuration)
+    ));
+}
+
+#[test]
+fn status_rejects_plaintext_remote_issuers() {
+    let config = GrantStatusConfig::new("http://issuer.example.com", RESOURCE, "resource-key");
+
+    assert!(matches!(
+        GrantStatusClient::new(config),
+        Err(GrantStatusError::Configuration)
+    ));
 }

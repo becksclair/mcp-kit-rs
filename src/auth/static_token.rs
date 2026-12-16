@@ -28,8 +28,10 @@ impl StaticTokenVerifier {
     }
 
     /// Accepts `token` as the caller described by `context`.
+    /// A static credential never inherits an issuer grant from the context.
     #[must_use]
-    pub fn with_token(mut self, token: impl Into<String>, context: AuthContext) -> Self {
+    pub fn with_token(mut self, token: impl Into<String>, mut context: AuthContext) -> Self {
+        context.grant_id = None;
         let token = Zeroizing::new(token.into());
         self.tokens.push((digest(&token), context));
         self

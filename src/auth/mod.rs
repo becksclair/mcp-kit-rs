@@ -15,11 +15,12 @@
 //! - `503` for [`AuthError::Unavailable`], so an issuer outage never looks like a bad token
 //! - `500` for [`AuthError::Internal`]
 
+mod grant_status;
 mod introspection;
 mod jwt;
 mod static_token;
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -31,6 +32,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+pub use grant_status::{GrantStatus, GrantStatusClient, GrantStatusConfig, GrantStatusError};
 pub use introspection::{IntrospectionConfig, IntrospectionVerifier};
 pub use jwt::{DevProfileError, JwtConfig, JwtVerifier};
 pub use static_token::StaticTokenVerifier;
@@ -40,7 +42,7 @@ use crate::BoxFuture;
 /// The verified caller, inserted into the request extensions of each admitted
 /// `/mcp` request. rmcp forwards it to tools through
 /// `Extension<http::request::Parts>`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AuthContext {
     /// The resource owner (`sub`).
     pub subject: String,
@@ -52,8 +54,24 @@ pub struct AuthContext {
     pub audience: Vec<String>,
     /// The token's unique ID (`jti`).
     pub token_id: Option<String>,
+    /// Opaque issuer grant identity across access-token rotations. Absent for
+    /// static credentials and tokens without a usable `grant_id` claim.
+    pub grant_id: Option<String>,
     /// Expiry as seconds since the Unix epoch (`exp`).
     pub expires_at: Option<u64>,
+}
+
+impl fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthContext")
+            .field("subject", &self.subject)
+            .field("client_id", &self.client_id)
+            .field("scopes", &self.scopes)
+            .field("audience", &self.audience)
+            .field("token_id", &self.token_id)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuthContext {
@@ -412,4 +430,12 @@ fn split_scopes(scope: Option<&str>) -> Vec<String> {
         .split_ascii_whitespace()
         .map(str::to_owned)
         .collect()
+}
+
+// An issuer-specific extension must not change token admission.
+fn grant_id(value: Value) -> Option<String> {
+    match value {
+        Value::String(id) if !id.trim().is_empty() => Some(id),
+        _ => None,
+    }
 }

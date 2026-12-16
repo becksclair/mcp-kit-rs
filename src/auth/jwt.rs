@@ -284,6 +284,8 @@ struct Claims {
     scope: Option<String>,
     #[serde(default)]
     jti: Option<String>,
+    #[serde(default)]
+    grant_id: Value,
 }
 
 impl TokenVerifier for JwtVerifier {
@@ -314,6 +316,7 @@ impl TokenVerifier for JwtVerifier {
                 scopes: super::split_scopes(claims.scope.as_deref()),
                 audience: claims.aud.into_vec(),
                 token_id: claims.jti,
+                grant_id: super::grant_id(claims.grant_id),
                 expires_at: Some(claims.exp),
             })
         })

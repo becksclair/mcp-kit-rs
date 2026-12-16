@@ -110,6 +110,8 @@ struct Introspection {
     #[serde(default)]
     jti: Option<String>,
     #[serde(default)]
+    grant_id: serde_json::Value,
+    #[serde(default)]
     exp: Option<u64>,
 }
 
@@ -161,6 +163,7 @@ impl TokenVerifier for IntrospectionVerifier {
                 scopes: super::split_scopes(body.scope.as_deref()),
                 audience,
                 token_id: body.jti,
+                grant_id: super::grant_id(body.grant_id),
                 expires_at: body.exp,
             })
         })
