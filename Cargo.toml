@@ -3,7 +3,7 @@ name = "mcp-kit"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
-description = "Composable stateless MCP HTTP server components"
+description = "Composable MCP HTTP server components"
 publish = false
 
 [lib]
@@ -73,8 +73,8 @@ zeroize = { version = "1.9.2", optional = true }
 axum = "0.8.9"
 futures-util = "0.3"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["form", "json"] }
-rmcp = { version = "=3.12.1", default-features = false, features = ["macros", "schemars"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "stream"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "macros", "schemars", "transport-streamable-http-client-reqwest"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 tracing = "0.1.44"
@@ -102,4 +102,8 @@ required-features = ["widget"]
 
 [[test]]
 name = "events"
+required-features = ["events"]
+
+[[test]]
+name = "custom_mcp"
 required-features = ["events"]

@@ -26,7 +26,10 @@ The caller owns its MCP handler and tool definitions. Follow the
 Axum routes to `HttpConfig::merge` so they run behind the same front door. For
 example, a caller can add its own `GET /version` route without putting
 application-specific behavior in `mcp-kit`. Routes merged into the finished
-router afterward skip the front door.
+router afterward skip the front door. `http::router` and
+`http::router_with_mcp` share one assembly function, so add a new route or layer
+there to cover both. [tests/custom_mcp.rs](tests/custom_mcp.rs) runs rmcp's
+client against a session transport behind auth and Events.
 
 New behavior goes behind the narrowest feature that needs it. Gate each test
 and example with `required-features` in [Cargo.toml](Cargo.toml). `just lint`
