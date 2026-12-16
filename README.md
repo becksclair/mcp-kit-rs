@@ -54,6 +54,34 @@ The chain moves on only when a verifier answers `InvalidToken`, so an issuer
 outage is never retried against static keys. Use `IntrospectionVerifier`
 instead of `JwtVerifier` when revocation must take effect immediately.
 
+### Check a grant before background delivery
+
+JWT verification and introspection expose the issuer's optional
+`AuthContext.grant_id`. It survives token rotation and distinguishes separate
+authorizations for the same client. Static credentials and tokens without a
+usable grant ID yield `None`. When constructing an `AuthContext` directly,
+use `grant_id: None` or `..Default::default()`.
+
+For issuers supporting `POST <issuer>/grants/status`, keep the verified grant
+ID with its issuer and resource. Keep it out of logs. Use the exact resource
+URI and its dedicated status secret to create a reusable client.
+
+```rust,ignore
+use mcp_kit::auth::{GrantStatus, GrantStatusClient, GrantStatusConfig};
+
+let client = GrantStatusClient::new(GrantStatusConfig::new(issuer, resource, secret))?;
+match client.check(&grant_id).await? {
+    GrantStatus::Active => deliver().await?,
+    GrantStatus::Inactive => stop_delivery(),
+}
+```
+
+The check sends only `grant_id` and `resource` as form fields, with the
+resource secret as a bearer credential. It needs no user token. Only HTTP
+200 with a boolean `active` gives a decision. Errors leave status unknown.
+Defer delivery and preserve the grant while retrying a transient failure or
+correcting configuration. The client never follows redirects.
+
 ## Embed a widget in a connector
 
 Enable the `widget` feature on `mcp-kit`. Build the
